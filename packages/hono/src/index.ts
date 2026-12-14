@@ -678,8 +678,18 @@ const MAYBE_PAID = new Set(["no-transaction-id", "settle-unconfirmed"]);
 // is to resend one of the payments it already has (Fable F4).
 const ERROR_ONLY = new Set([...MAYBE_PAID, "two-payment-headers"]);
 
-/** The `x402Version` a base64 JSON payment header claims; undefined if unreadable. */
+/**
+ * The longest payment header worth decoding: the adapter's
+ * MAX_X_PAYMENT_CHARS (8192), restated because this package never imports
+ * the adapter (D-7). A test pins the boundary at exactly 8192 and 8196.
+ */
+const PAYMENT_HEADER_MAX_CHARS = 8192;
+
+/** The `x402Version` a base64 JSON payment header claims; undefined if
+ * unreadable or over the cap (the adapter refused it before decoding, so
+ * this does not decode it either: Fable N2). */
 function x402VersionOf(header: string): unknown {
+  if (header.length > PAYMENT_HEADER_MAX_CHARS) return undefined;
   try {
     return (JSON.parse(atob(header)) as { x402Version?: unknown })?.x402Version;
   } catch {
@@ -827,17 +837,24 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
       // x402 v2 test mode: the same offer in the header a v2 buyer reads
       // first. The v1 body above is unchanged (http.md: "Response bodies are
       // a server implementation concern").
-      if (v2)
-        c.header(
-          "payment-required",
-          v2.paymentRequiredHeader(
+      // A pluggable hook: if it throws, the header is left out and the
+      // request still gets the v1 402. A throw escaping here would reach the
+      // fail-open wrapper and serve the page unpaid (Fable N1).
+      if (v2) {
+        let header: string | undefined;
+        try {
+          header = v2.paymentRequiredHeader(
             cfg,
             resourceOf(c),
             rejectedReason !== undefined
               ? paymentError(rejectedReason)
               : undefined,
-          ),
-        );
+          );
+        } catch {
+          header = undefined;
+        }
+        if (header !== undefined) c.header("payment-required", header);
+      }
     }
     if (cfg.toll.stripe.enabled)
       c.header(

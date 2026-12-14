@@ -409,7 +409,7 @@ Each row has six fields:
 
 - `name` — the field (`method`, `path`, `host`, `scheme`, `user-agent`, `accept`, `cookie`,
   `sec-fetch-site`, `signature`, `signature-input`, `signature-agent`, `x-payment`,
-  `fareseal-voucher`, `client_ip`, `body`).
+  `payment-signature`, `fareseal-voucher`, `tollbooth-voucher`, `client_ip`, `body`).
 - `value` — what was read, or `null`.
 - `read` — `"value"`, `"presence only"` or `"not read"`.
 - `used_for` — what Fareseal uses it for.
@@ -417,8 +417,10 @@ Each row has six fields:
 - `present` — whether the field was sent in this request (`true`/`false`).
 
 Secrets are read for presence only, value `null`: the cookie, `signature`, `signature-input`,
-`x-payment` and `fareseal-voucher`. These rows show `present`, but their value stays `null`. The body
-reads `"not read"` and `present: false`. `never_read` lists the cookie value,
+`x-payment`, `payment-signature` (x402 v2 test mode only), `fareseal-voucher` and `tollbooth-voucher`
+(the pre-rename voucher header, read until 3.0.0). These rows show `present`, but their value stays
+`null`. The body reads `"not read"` and `present: false`, and so does `payment-signature` when x402 v2
+test mode is off. `never_read` lists the cookie value,
 the request body, country, ASN and `request.cf`.
 
 `kept_scope` is always `"an ordinary request like this one; this arrival request itself is never

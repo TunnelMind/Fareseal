@@ -66,7 +66,9 @@ const x402Schema = z
      * x402 v2 as Cloudflare's Monetization Gateway buyers do - a
      * PAYMENT-REQUIRED header on every 402, PAYMENT-SIGNATURE accepted as the
      * payment, PAYMENT-RESPONSE on the paid answer. Off by default; with it
-     * off nothing on the wire changes. See docs/x402-v2-cloudflare-diff.md.
+     * off nothing on the payment path changes (PAYMENT-SIGNATURE is not
+     * read, no new header is sent); the /_fareseal/arrival reading lists
+     * payment-signature as "not read". See docs/x402-v2-cloudflare-diff.md.
      */
     v2_test_mode: z.boolean().prefault(false),
   })
