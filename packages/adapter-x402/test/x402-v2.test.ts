@@ -24,7 +24,11 @@ import {
   payment,
   signAuth,
 } from "./fixtures/payment.js";
-import { buyerPayV2, decodeHeader } from "./fixtures/v2-buyer.js";
+import {
+  b64JsonEscaped,
+  buyerPayV2,
+  decodeHeader,
+} from "./fixtures/v2-buyer.js";
 
 const CFG = parseConfig(`
 mode = "toll"
@@ -172,6 +176,91 @@ describe("PAYMENT-SIGNATURE -> the same authorization as X-PAYMENT", () => {
       expect(v2PaymentToV1(value, CFG), reason).toEqual({ ok: false, reason });
   });
 
+  it("F1: characters above U+00FF anywhere refuse, never throw", () => {
+    const accepted = {
+      scheme: "exact",
+      network: "eip155:84532",
+      payTo: PAY_TO,
+      asset: NETWORKS["base-sepolia"].asset,
+    };
+    // The reviewer's repro: "\u0100" as the signature, an empty authorization.
+    const repro = b64JsonEscaped({
+      x402Version: 2,
+      accepted,
+      payload: { signature: "\u0100", authorization: {} },
+    });
+    expect(() => v2PaymentToV1(repro, CFG)).not.toThrow();
+    expect(v2PaymentToV1(repro, CFG)).toEqual({
+      ok: false,
+      reason: "malformed-payment-signature",
+    });
+    // Every field present, each a string, one of them above U+00FF.
+    const auth = makeAuth();
+    for (const key of [
+      "signature",
+      "from",
+      "to",
+      "value",
+      "validAfter",
+      "validBefore",
+      "nonce",
+    ]) {
+      const payload: Record<string, unknown> = {
+        signature: signAuth(auth),
+        authorization: { ...auth },
+      };
+      if (key === "signature") payload.signature = "0x\u0100";
+      else (payload.authorization as Record<string, string>)[key] = "\u0100";
+      const v = b64JsonEscaped({ x402Version: 2, accepted, payload });
+      expect(v2PaymentToV1(v, CFG), key).toEqual({
+        ok: false,
+        reason: "malformed-payment-signature",
+      });
+    }
+    // A non-string authorization field is refused too.
+    const numeric = b64JsonEscaped({
+      x402Version: 2,
+      accepted,
+      payload: { signature: "0x00", authorization: { ...auth, value: 1000 } },
+    });
+    expect(v2PaymentToV1(numeric, CFG).ok).toBe(false);
+  });
+
+  it("F3: only the six EIP-3009 fields reach the X-PAYMENT value", () => {
+    const r = v2PaymentToV1(
+      pay((p) => {
+        const a = (p.payload as { authorization: Record<string, string> })
+          .authorization;
+        a["\u0100extra"] = "x";
+        a.injected = "y";
+      }),
+      CFG,
+    );
+    expect(r.ok).toBe(true);
+    if (r.ok)
+      expect(
+        Object.keys(JSON.parse(atob(r.xPayment)).payload.authorization).sort(),
+      ).toEqual(
+        ["from", "nonce", "to", "validAfter", "validBefore", "value"].sort(),
+      );
+  });
+
+  it("F5: an `extra` that is not a plain object is refused", () => {
+    for (const extra of [
+      [{ assetTransferMethod: "permit2" }],
+      "permit2",
+      null,
+      7,
+    ])
+      expect(
+        v2PaymentToV1(
+          pay((p) => setAccepted(p, "extra", extra)),
+          CFG,
+        ),
+        JSON.stringify(extra),
+      ).toEqual({ ok: false, reason: "malformed-payment-signature" });
+  });
+
   it("an explicit eip3009 transfer method is the default and accepted", () => {
     const r = v2PaymentToV1(
       pay((p) =>
@@ -266,12 +355,16 @@ describe("PAYMENT-RESPONSE (v2 SettlementResponse)", () => {
       decodeHeader(
         x402v2.paymentResponseHeader(CFG, { transaction: "", payer: null }),
       ),
-    ).toEqual({
-      success: true,
-      transaction: "",
-      network: "eip155:84532",
-      payer: null,
-    });
+    ).toEqual({ success: true, transaction: "", network: "eip155:84532" });
+    // O4: omitted, not null (spec 5.3.2: optional string).
+    expect(
+      Object.hasOwn(
+        decodeHeader<object>(
+          x402v2.paymentResponseHeader(CFG, { transaction: "", payer: null }),
+        ),
+        "payer",
+      ),
+    ).toBe(false);
   });
 });
 

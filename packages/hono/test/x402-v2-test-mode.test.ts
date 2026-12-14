@@ -7,14 +7,16 @@ import {
   verifyProof,
   x402v2,
 } from "@tunnelmindai/fareseal-adapter-x402";
+import { parseConfig } from "@tunnelmindai/fareseal-core";
 import { Hono } from "hono";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   NOW,
   PAY_TO,
   validPayment,
 } from "../../adapter-x402/test/fixtures/payment.js";
 import {
+  b64JsonEscaped,
   buyerPayV2,
   type DecodedPaymentRequired,
   decodeHeader,
@@ -60,6 +62,153 @@ describe("x402 v2 test mode - hono", () => {
     expect(() =>
       fareseal({ config: TOLL(false), x402: { buildOffer, verifyProof } }),
     ).not.toThrow();
+  });
+
+  it("F2: a config OBJECT with test mode on mainnet is refused at startup", () => {
+    const parsed = parseConfig(TOLL(false));
+    const cfg = {
+      ...parsed,
+      toll: {
+        ...parsed.toll,
+        x402: {
+          ...parsed.toll.x402,
+          network: "base" as const,
+          v2_test_mode: true,
+        },
+      },
+    };
+    const settling = { buildOffer, verifyProof, v2: x402v2, settles: true };
+    expect(() => fareseal({ config: cfg, x402: settling })).toThrowError(
+      /v2_test_mode: test mode runs on base-sepolia only/,
+    );
+    // Without an adapter too: the config itself is wrong.
+    expect(() => fareseal({ config: cfg })).toThrowError(/base-sepolia only/);
+  });
+
+  it("F1: a throwing or non-Latin-1 v2 payment is a 402, never the page", async () => {
+    const accepted = {
+      scheme: "exact",
+      network: "eip155:84532",
+      payTo: PAY_TO,
+      asset: "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
+    };
+    const repro = b64JsonEscaped({
+      x402Version: 2,
+      accepted,
+      payload: { signature: "\u0100", authorization: {} },
+    });
+    const r = await app(true).request("http://example.com/article", {
+      headers: { ...curl, "payment-signature": repro },
+    });
+    expect(r.status).toBe(402);
+    // A hook that throws fails closed, not open.
+    const a = new Hono();
+    a.use(
+      fareseal({
+        config: TOLL(true),
+        x402: {
+          buildOffer,
+          verifyProof,
+          v2: {
+            ...x402v2,
+            toV1Payment: () => {
+              throw new Error("boom");
+            },
+          },
+        },
+        nowS: () => NOW,
+      }),
+    );
+    a.get("*", (c) => c.text("content"));
+    const r2 = await a.request("http://example.com/article", {
+      headers: { ...curl, "payment-signature": repro },
+    });
+    expect(r2.status).toBe(402);
+    expect(await r2.text()).not.toBe("content");
+  });
+
+  it("O5: test mode with x402 disabled warns at startup", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      fareseal({
+        config: `${TOLL(true).replace(`pay_to = "${PAY_TO}"`, `pay_to = "${PAY_TO}"\nenabled = false`)}\n[toll.stripe]\nenabled = true\npayment_link = "https://pay.example/x"\nwebhook_secret = "whsec_test"`,
+        x402: { buildOffer, verifyProof, v2: x402v2 },
+      });
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringMatching(
+          /v2_test_mode is set but toll\.x402\.enabled is false/,
+        ),
+      );
+      warn.mockClear();
+      fareseal({
+        config: TOLL(true),
+        x402: { buildOffer, verifyProof, v2: x402v2 },
+      });
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("O3: refusal texts name the header the payer actually sent", async () => {
+    const a = app(true);
+    const r1 = await a.request("http://example.com/article", { headers: curl });
+    const pr = r1.headers.get("payment-required");
+    // A v2 payment whose authorization verifyProof calls malformed.
+    const badValue = buyerPayV2(pr, {
+      nowS: NOW,
+      mutate: (p) => {
+        (
+          p.payload as { authorization: { value: string } }
+        ).authorization.value = "not-a-number";
+      },
+    });
+    const r2 = await a.request("http://example.com/article", {
+      headers: { ...curl, "payment-signature": badValue },
+    });
+    expect(((await r2.json()) as { error: string }).error).toBe(
+      "malformed PAYMENT-SIGNATURE header",
+    );
+    // A v2 payload sent in X-PAYMENT: a version mismatch, in test mode.
+    const r3 = await a.request("http://example.com/article", {
+      headers: { ...curl, "x-payment": buyerPayV2(pr, { nowS: NOW }) },
+    });
+    expect(((await r3.json()) as { error: string }).error).toBe(
+      "x402Version does not match the header (X-PAYMENT carries v1, PAYMENT-SIGNATURE v2)",
+    );
+    // Test mode off: the v1 text, unchanged.
+    const r4 = await app(false).request("http://example.com/article", {
+      headers: { ...curl, "x-payment": buyerPayV2(pr, { nowS: NOW }) },
+    });
+    expect(((await r4.json()) as { error: string }).error).toBe(
+      "malformed X-PAYMENT header",
+    );
+  });
+
+  it("O2: the arrival route shows PAYMENT-SIGNATURE presence in test mode, never its value", async () => {
+    const r = await app(true).request("http://example.com/_fareseal/arrival", {
+      headers: { ...curl, "payment-signature": "c2VjcmV0LXYy" },
+    });
+    expect(r.status).toBe(200);
+    const text = await r.text();
+    expect(text).not.toContain("c2VjcmV0LXYy");
+    const rowOf = (t: string) =>
+      (JSON.parse(t) as { rows: { name: string }[] }).rows.find(
+        (x) => x.name === "payment-signature",
+      );
+    expect(rowOf(text)).toMatchObject({
+      read: "presence only",
+      present: true,
+      value: null,
+    });
+    const off = await app(false).request(
+      "http://example.com/_fareseal/arrival",
+      { headers: { ...curl, "payment-signature": "c2VjcmV0LXYy" } },
+    );
+    expect(rowOf(await off.text())).toMatchObject({
+      read: "not read",
+      present: false,
+    });
   });
 
   it("verify-only: a v2 payment passes with an empty-transaction PAYMENT-RESPONSE", async () => {

@@ -28,6 +28,8 @@ export interface PipelineRequest {
   /** X-PAYMENT header, verbatim, when the client is retrying with proof
    *  (PAYMENT-SIGNATURE instead, verbatim, in x402 v2 test mode). */
   payment?: string;
+  /** PAYMENT-SIGNATURE header, verbatim; read only in x402 v2 test mode. */
+  paymentSignature?: string;
   /** Fareseal-Voucher header, verbatim. */
   voucher?: string;
   /** Client IP from a source the binding trusts; absent when it has none. */

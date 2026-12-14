@@ -4,9 +4,10 @@
 // exchange against fareseal. The settle route is a MOCK (a recording service
 // binding): no facilitator, no chain, no money. base-sepolia only; config
 // refuses test mode anywhere else. See docs/x402-v2-cloudflare-diff.md.
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { PAY_TO, PAYER } from "../../adapter-x402/test/fixtures/payment.js";
 import {
+  b64JsonEscaped,
   buyerPayV2,
   type DecodedPaymentRequired,
   decodeHeader,
@@ -23,20 +24,22 @@ const tomlV2 = (on: boolean) =>
     `pay_to = "${PAY_TO}"\nv2_test_mode = ${on}`,
   );
 
-/** The mocked settle route: records each POST, answers settled:true. */
-function mockSettle() {
+/** The mocked settle route: records each POST; answers settled:true unless
+ * told otherwise. No facilitator, no chain. */
+type Answer = { status: number; body: unknown };
+const SETTLED: Answer = {
+  status: 200,
+  body: { ok: true, data: { settled: true, payer: PAYER, tx: TX } },
+};
+function mockSettle(answer: Answer = SETTLED) {
   const b = {
     settles: [] as Record<string, unknown>[],
     fetch: async (req: Request) => {
       if (req.url === SETTLE_URL) {
         b.settles.push((await req.json()) as Record<string, unknown>);
-        return new Response(
-          JSON.stringify({
-            ok: true,
-            data: { settled: true, payer: PAYER, tx: TX },
-          }),
-          { status: 200 },
-        );
+        return new Response(JSON.stringify(answer.body), {
+          status: answer.status,
+        });
       }
       return new Response("{}", { status: 200 });
     },
@@ -44,8 +47,8 @@ function mockSettle() {
   return b;
 }
 
-function site(on: boolean) {
-  const binding = mockSettle();
+function site(on: boolean, answer: Answer = SETTLED) {
+  const binding = mockSettle(answer);
   const mw = createPagesMiddleware({
     config: tomlV2(on),
     settle: { url: SETTLE_URL },
@@ -160,16 +163,6 @@ describe("x402 v2 test mode - a spec-shaped buyer, mocked settlement", () => {
         },
         "wrong network",
       ],
-      [
-        {
-          "payment-signature": buyerPayV2(pr, {
-            nowS: nowS(),
-            nonceHex: nonce(),
-          }),
-          "x-payment": "anything",
-        },
-        "send one payment header (X-PAYMENT or PAYMENT-SIGNATURE), not both",
-      ],
     ];
     for (const [headers, error] of cases) {
       const r = await s.get("/a", headers);
@@ -181,6 +174,138 @@ describe("x402 v2 test mode - a spec-shaped buyer, mocked settlement", () => {
       expect(((await r.json()) as { error: string }).error).toBe(error);
     }
     expect(s.binding.settles).toHaveLength(0);
+  });
+
+  it("F4: both payment headers: error-only 402 (no accepts, no PAYMENT-REQUIRED), no settle", async () => {
+    const s = site(true);
+    const pr = (await s.get("/a")).headers.get("payment-required");
+    const r = await s.get("/a", {
+      "payment-signature": buyerPayV2(pr, { nowS: nowS(), nonceHex: nonce() }),
+      "x-payment": "anything",
+    });
+    expect(r.status).toBe(402);
+    expect(r.headers.get("payment-required")).toBeNull();
+    expect(r.headers.get("x-payment-required")).toBeNull();
+    expect(r.headers.get("cache-control")).toBe("no-store");
+    expect(await r.json()).toEqual({
+      x402Version: 1,
+      error:
+        "send one payment header (X-PAYMENT or PAYMENT-SIGNATURE), not both",
+    });
+    expect(s.binding.settles).toHaveLength(0);
+  });
+
+  it("F1: characters above U+00FF in PAYMENT-SIGNATURE get a 402, never the page, and no settle", async () => {
+    const s = site(true);
+    const accepted = {
+      scheme: "exact",
+      network: "eip155:84532",
+      payTo: PAY_TO,
+      asset: "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
+    };
+    const headers = [
+      // The reviewer's repro.
+      b64JsonEscaped({
+        x402Version: 2,
+        accepted,
+        payload: { signature: "\u0100", authorization: {} },
+      }),
+      // An extra authorization key above U+00FF, required fields absent.
+      b64JsonEscaped({
+        x402Version: 2,
+        accepted,
+        payload: { signature: "0x00", authorization: { "\u0100": "x" } },
+      }),
+    ];
+    for (const ps of headers) {
+      const r = await s.get("/research", { "payment-signature": ps });
+      expect(r.status).toBe(402);
+      expect(await r.text()).not.toBe("site content");
+      expect(
+        decodeHeader<DecodedPaymentRequired>(r.headers.get("payment-required"))
+          .error,
+      ).toBe("malformed PAYMENT-SIGNATURE header");
+    }
+    expect(s.binding.settles).toHaveLength(0);
+  });
+
+  it("F3: a valid payment with extra authorization keys settles once, with only the six fields", async () => {
+    const s = site(true);
+    const pr = (await s.get("/a")).headers.get("payment-required");
+    const ps = buyerPayV2(pr, {
+      nowS: nowS(),
+      nonceHex: nonce(),
+      mutate: (p) => {
+        const a = (p.payload as { authorization: Record<string, string> })
+          .authorization;
+        a["\u0100extra"] = "x";
+      },
+    });
+    const r = await s.get("/a", { "payment-signature": ps });
+    expect(r.status).toBe(200);
+    expect(s.binding.settles).toHaveLength(1);
+    const sent = JSON.parse(atob(s.binding.settles[0]?.payment as string));
+    expect(Object.keys(sent.payload.authorization).sort()).toEqual(
+      ["from", "nonce", "to", "validAfter", "validBefore", "value"].sort(),
+    );
+  });
+
+  it("O1: maybe paid (settle says settled:true with a 502): error-only 402, no PAYMENT-REQUIRED", async () => {
+    const s = site(true, {
+      status: 502,
+      body: { ok: true, data: { settled: true, payer: PAYER, tx: TX } },
+    });
+    const pr = (await s.get("/a")).headers.get("payment-required");
+    const r = await s.get("/a", {
+      "payment-signature": buyerPayV2(pr, { nowS: nowS(), nonceHex: nonce() }),
+    });
+    expect(r.status).toBe(402);
+    expect(r.headers.get("payment-required")).toBeNull();
+    expect(r.headers.get("x-payment-required")).toBeNull();
+    expect(await r.json()).toEqual({
+      x402Version: 1,
+      error:
+        "settlement status unconfirmed; do not sign a new payment; the same payment may be retried, or contact the operator",
+    });
+    expect(s.binding.settles).toHaveLength(1);
+  });
+
+  it("O1: a held early v2 payment gets retry-after, beside the offer", async () => {
+    const T0 = 1_800_000_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(T0 * 1000);
+    try {
+      const s = site(true, {
+        status: 200,
+        body: {
+          ok: true,
+          data: {
+            settled: false,
+            reason: "invalid_exact_evm_payload_authorization_valid_after",
+          },
+        },
+      });
+      const pr = (await s.get("/r")).headers.get("payment-required");
+      const ps = buyerPayV2(pr, {
+        nowS: T0,
+        nonceHex: nonce(),
+        validAfterS: T0 + 55,
+      });
+      const first = await s.get("/r", { "payment-signature": ps });
+      expect(first.status).toBe(402);
+      expect(first.headers.has("retry-after")).toBe(false);
+      clock.mockReturnValue((T0 + 10) * 1000);
+      const held = await s.get("/r", { "payment-signature": ps });
+      expect(held.status).toBe(402);
+      expect(held.headers.get("retry-after")).toBe("45");
+      expect(
+        decodeHeader<DecodedPaymentRequired>(
+          held.headers.get("payment-required"),
+        ).error,
+      ).toBe("authorization not yet valid");
+      expect(s.binding.settles).toHaveLength(1); // held: no second settle
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("test mode OFF: no PAYMENT-REQUIRED, PAYMENT-SIGNATURE is not read, nothing settles", async () => {

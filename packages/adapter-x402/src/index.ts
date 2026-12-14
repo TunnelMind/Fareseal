@@ -331,15 +331,6 @@ export interface PaymentRequiredV2 {
   accepts: X402RequirementV2[];
 }
 
-/** The decoded `PAYMENT-SIGNATURE` header (v2 spec 5.2), exact EVM scheme. */
-export interface PaymentPayloadV2 {
-  x402Version: 2;
-  resource?: ResourceInfoV2;
-  accepted: X402RequirementV2 & { extra?: Record<string, unknown> };
-  payload: { signature: string; authorization: TransferAuthorization };
-  extensions?: Record<string, unknown>;
-}
-
 /** The v2 default `error` when no payment was presented (http.md example). */
 export const PAYMENT_SIGNATURE_REQUIRED =
   "PAYMENT-SIGNATURE header is required";
@@ -391,8 +382,12 @@ const isObject = (v: unknown): v is Record<string, unknown> =>
 /**
  * A `PAYMENT-SIGNATURE` value -> the X-PAYMENT value carrying the same signed
  * authorization, after checking what the buyer says it accepted against our
- * own offer. Never throws. The header names the version (ADR-038 sec. 2):
- * a v1 payload here is refused, never quietly accepted.
+ * own offer. The header names the version: a v1 payload
+ * here is refused, never quietly accepted.
+ *
+ * Never throws, by construction: every failure, the re-encode included, is a
+ * `malformed-payment-signature` refusal. A throw here would reach the
+ * bindings' fail-open wrappers and serve the page unpaid (Fable F1).
  */
 export function v2PaymentToV1(
   paymentSignature: string,
@@ -423,6 +418,19 @@ export function v2PaymentToV1(
     !isObject(inner.authorization)
   )
     return fail("malformed-payment-signature");
+  // Only the six EIP-3009 fields, each a string, are carried on: an unknown
+  // key never reaches the settle body (Fable F3).
+  const a = inner.authorization;
+  const authorization = {
+    from: a.from,
+    to: a.to,
+    value: a.value,
+    validAfter: a.validAfter,
+    validBefore: a.validBefore,
+    nonce: a.nonce,
+  };
+  if (!Object.values(authorization).every((v) => typeof v === "string"))
+    return fail("malformed-payment-signature");
   const net = networkOf(cfg.toll.x402.network);
   if (accepted.network !== CAIP2[cfg.toll.x402.network])
     return fail("network-mismatch");
@@ -432,9 +440,11 @@ export function v2PaymentToV1(
     return fail("wrong-asset");
   // exact EVM: an absent method means eip3009; any other (permit2, erc7710)
   // signs a different payload this adapter cannot check.
-  const method = isObject(accepted.extra)
-    ? accepted.extra.assetTransferMethod
-    : undefined;
+  // `extra` that is present but not a plain object (an array, a string)
+  // could hide a transfer method from this check: refused (Fable F5).
+  if (accepted.extra !== undefined && !isObject(accepted.extra))
+    return fail("malformed-payment-signature");
+  const method = accepted.extra?.assetTransferMethod;
   if (method !== undefined && method !== "eip3009")
     return fail("unsupported-transfer-method");
   const v1: PaymentPayload = {
@@ -443,10 +453,15 @@ export function v2PaymentToV1(
     network: cfg.toll.x402.network,
     payload: {
       signature: inner.signature,
-      authorization: inner.authorization as unknown as TransferAuthorization,
+      authorization: authorization as TransferAuthorization,
     },
   };
-  return { ok: true, xPayment: encodePayment(v1) };
+  // btoa throws on any character above U+00FF (e.g. "\u0100" in a field).
+  try {
+    return { ok: true, xPayment: encodePayment(v1) };
+  } catch {
+    return fail("malformed-payment-signature");
+  }
 }
 
 /** The v2 `SettlementResponse` for a passed payment (v2 spec 5.3). */
@@ -457,13 +472,15 @@ export function paymentResponseV2(
   success: true;
   transaction: string;
   network: string;
-  payer: string | null;
+  payer?: string;
 } {
+  // `payer` is optional in the spec (5.3.2): omitted, never null, when the
+  // verifier named none.
   return {
     success: true,
     transaction: result.transaction,
     network: CAIP2[cfg.toll.x402.network],
-    payer: result.payer,
+    ...(result.payer !== null ? { payer: result.payer } : {}),
   };
 }
 

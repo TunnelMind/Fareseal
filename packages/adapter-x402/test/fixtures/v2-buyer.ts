@@ -50,6 +50,8 @@ export function buyerPayV2(
   opts: {
     nowS: number;
     nonceHex?: string;
+    /** validAfter (epoch s); 0 when absent. */
+    validAfterS?: number;
     mutate?: (p: Record<string, unknown>) => void;
   },
 ): string {
@@ -67,7 +69,7 @@ export function buyerPayV2(
     from: PAYER,
     to: accepted.payTo,
     value: accepted.amount,
-    validAfter: "0",
+    validAfter: String(opts.validAfterS ?? 0),
     validBefore: String(opts.nowS + accepted.maxTimeoutSeconds),
     nonce: `0x${opts.nonceHex ?? "22".repeat(32)}`,
   };
@@ -107,5 +109,19 @@ export function buyerPayV2(
     ...(pr.extensions ? { extensions: pr.extensions } : {}),
   };
   opts.mutate?.(payload);
-  return btoa(JSON.stringify(payload));
+  return b64JsonEscaped(payload);
+}
+
+/**
+ * base64 of JSON whose non-Latin-1 characters are written as \uXXXX escapes,
+ * so the header itself is plain ASCII but JSON.parse on the server yields
+ * characters above U+00FF (the Fable F1 repro shape: btoa then throws).
+ */
+export function b64JsonEscaped(value: unknown): string {
+  return btoa(
+    JSON.stringify(value).replace(
+      /[Ā-￿]/g,
+      (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+    ),
+  );
 }

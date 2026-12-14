@@ -2,16 +2,13 @@
 
 Status: test mode only (`[toll.x402] v2_test_mode`, base-sepolia only).
 Nothing here enables or settles a real payment, and no price changes. The
-money ADR is still pending, and so is data-api ADR-038 (x402 v2 beside v1,
-Proposed 2026-10-28). This doc and its PR cover only the Fareseal slice:
-header and field names. They do not cover Bazaar, the data-api settle route's
-v2 support, or mainnet.
+decisions on real-money x402 and on x402 v2 for the settle service are still
+pending. This doc and its PR cover only the Fareseal slice: header and field
+names. They do not cover Bazaar, the settle service's v2 support, or mainnet.
 
-Code read: `TunnelMind/Fareseal` `main` at `761ac7b` (2026-11-17). CI runs
-from this repo (`.github/workflows/ci.yml`), and Fareseal is not folded into
-the `TunnelMind/tm` monorepo: `tm`'s `apps/`, `packages/`, `services/`,
-`crates/` and `tools/` hold no Fareseal or Tollbooth folder (checked
-2026-12-14). All line numbers below refer to `761ac7b`, before this change.
+Code read: `TunnelMind/Fareseal` `main` at `761ac7b` (2026-11-17), the
+repo CI runs from. All line numbers below refer to `761ac7b`, before this
+change.
 
 Sources (fetched 2026-12-14):
 
@@ -95,16 +92,13 @@ dialects side by side.
   the 402 is error-only, `{x402Version: 1, error}`, with no `accepts` and no
   offer (`hono/src/index.ts:708-718`, R012).
 
-**How this relates to the signed `GET /v1/pricing`:** it doesn't. That route
-belongs to the Data API (`tunnelmind-data-api` `api/routes/pricing.js`). It is
-the Data API's own tiered schedule in USDC atomics (band 100 to 100000),
-signed with `attachReceipt` (`pricing.js:43`). Fareseal's price is the site
-operator's `toll.price_usd`. The default is `"0.001"` = 1000 atomics, which
-sits inside the Data API band by coincidence, not by reference. Fareseal's
-402 is **unsigned** and never reads `/v1/pricing`. The Data API settle route
-(`api/routes/fareseal-settle.js:54-60`) checks only that the forwarded
-`price_usd` is in (0, $10]. Linking the two would be a pricing change and is
-out of scope (open question Q6).
+**How this relates to the TunnelMind Data API's signed `GET /v1/pricing`:**
+it doesn't. That route publishes the Data API's own price schedule, signed.
+Fareseal's price is the site operator's `toll.price_usd` (default
+`"0.001"`, 1000 USDC atomics). Fareseal's 402 is **unsigned** and never reads
+`/v1/pricing`; the settle service it posts to receives the operator's
+`price_usd` with each payment. Linking the two would be a pricing change and
+is out of scope (open question Q6).
 
 ### 3. Differences: Fareseal (today) vs x402 v2 spec vs Cloudflare MG
 
@@ -125,7 +119,7 @@ out of scope (open question Q6).
 | Receipt header | `x-payment-response`, base64 `{success, transaction, network, payer}` | `PAYMENT-RESPONSE`, base64 `SettlementResponse` (`network` is CAIP-2; optional `errorReason`, `amount`, `extensions`) | `PAYMENT-RESPONSE`, made by the gateway after settle | `payment-response` with CAIP-2 `network` for a v2 payer; a v1 payer still gets `x-payment-response` |
 | Failed settlement | 402 with the offer and `error` text; error-only for "maybe paid" | 402 + `PAYMENT-RESPONSE` `{success:false, errorReason, ...}` (http.md failure example); `settlement_pending` must carry the tx hash | not described for buyers | unchanged: a v2 payer gets `PAYMENT-REQUIRED` with `error`. "Maybe paid" stays error-only, with **no** `PAYMENT-REQUIRED` (Q3) |
 | Malformed payment status | 402 | 400 "Invalid Payment" (http.md error table) | not described | unchanged, 402 (Q4) |
-| When settle runs | Cloudflare binding: local verify → settle (data-api: facilitator verify + settle) → origin → respond. Verify-only bindings never settle. | `authorization` flow (default): verify → resource → settle → respond; at least one check before the resource (sec. 6.1) | verify → origin → settle → respond; not served if settle fails | unchanged (Q2) |
+| When settle runs | Cloudflare binding: local verify → settle (the settle service runs the facilitator's verify + settle) → origin → respond. Verify-only bindings never settle. | `authorization` flow (default): verify → resource → settle → respond; at least one check before the resource (paraphrase of sec. 6.1) | verify → origin → settle → respond; not served if settle fails | unchanged (Q2) |
 | Origin-side headers | n/a | n/a | `PAYMENT-CONTEXT` (signed JWT, gateway to origin), `PAYMENT-SETTLEMENT` (`upto` only) | n/a: buyers never see these; Fareseal is the origin and the gateway at once |
 | Schemes | `exact` | `exact`, `upto`, ... | `exact`, `upto` | `exact` only |
 | CORS | none set | SHOULD expose `PAYMENT-REQUIRED`/`PAYMENT-RESPONSE` and allow `PAYMENT-SIGNATURE` for browser clients (http.md "Browser clients") | not described | unchanged; Fareseal's buyers are crawlers, not pages (Q5) |
@@ -196,11 +190,18 @@ Yes, one request can carry both, and they do not interact cryptographically.
     five new refusal texts exist (`malformed-payment-signature`,
     `x402-version-mismatch`, `two-payment-headers`, `wrong-asset`,
     `unsupported-transfer-method`).
+  - Both payment headers on one request get an error-only 402 (no
+    `accepts`, no `payment-required`), like the "maybe paid" answers.
+  - Any failure turning a v2 payment into the v1 value, a throwing hook
+    included, is a refusal (402), never a pass.
+  - `/_fareseal/arrival` shows `payment-signature` presence (never its
+    value) in test mode.
   - With test mode off, `PAYMENT-SIGNATURE` is never read and no new header
     is sent.
 - `cloudflare`: passes `v2: x402v2`. A v2 payment reaches the settle route
-  as the v1 body it already accepts (`{payment, price_usd}`), so the Data
-  API contract is unchanged.
+  in the v1 body it already accepts (`{payment, price_usd, resource}`, where
+  `payment` is the v1 `X-PAYMENT` value), so the settle contract is
+  unchanged.
 
 ## Open questions (nothing below is built on)
 
@@ -216,11 +217,13 @@ Yes, one request can carry both, and they do not interact cryptographically.
   resolved payment flow is not `authorization`". This is money semantics, so
   it is for the money ADR.
 - **Q3. "Maybe paid" for a v2 payer.** Today this is an error-only 402 with
-  no `PAYMENT-REQUIRED`, so the reference client cannot parse it and stops,
-  which is safe: it does not sign again. The spec's alternative is
-  `PAYMENT-RESPONSE` `{success:false, errorReason:"settlement_pending",
-  transaction}`, which needs the broadcast hash that the data-api settle
-  route does not return on a timeout.
+  no `PAYMENT-REQUIRED` and a v1 body `{x402Version: 1, error}` with no
+  `accepts`. The reference client falls back to that body (it says
+  `x402Version: 1`), parses it, and then finds no option to select, so it
+  stops without signing again, which is the safe outcome. The spec's
+  alternative is `PAYMENT-RESPONSE` `{success:false,
+  errorReason:"settlement_pending", transaction}`, which needs the
+  broadcast hash that the settle service does not return on a timeout.
 - **Q4. 400 vs 402 for a malformed payment.** The http.md table says 400.
   Fareseal answers 402 with the offer. Changing it changes v1 behaviour and
   the maze ledger, so it is not done.
@@ -236,7 +239,6 @@ Yes, one request can carry both, and they do not interact cryptographically.
   Cloudflare MG is a US closed beta, and its docs do not mention testnets.
   Whether `@x402/fetch` as configured in Cloudflare's examples pays a
   base-sepolia 402 is unverified.
-- **Q9. Mainnet and the settle route.** The data-api settle route still
-  accepts v1 only (`fareseal-settle.js:83`) and pins its resource
-  (`:43`). Turning v2 on for real money needs ADR-038 (or its successor)
-  accepted, the money ADR, and Josh's word.
+- **Q9. Mainnet and the settle service.** The settle service accepts v1
+  payloads only. Turning v2 on for real money needs the pending decisions
+  on x402 v2 and real-money payments, and the owner's word.
