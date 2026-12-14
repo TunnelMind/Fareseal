@@ -16,3 +16,21 @@ it("requestFromContext reads exactly REQUEST_HEADERS_READ", () => {
   );
   expect([...read].sort()).toEqual([...REQUEST_HEADERS_READ].sort());
 });
+
+// O2: headers read outside the parser (paymentVia reads x-payment and
+// payment-signature with c.req.header) must be in the reading too. Only the
+// two route-specific credentials below are exempt: they belong to the report
+// and Stripe webhook routes, never to a tolled request.
+it("every c.req.header read is in REQUEST_HEADERS_READ or a named route credential", () => {
+  const src = readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
+  const read = new Set(
+    [...src.matchAll(/req\.header\("([a-z-]+)"\)/g)].map((m) => m[1]),
+  );
+  expect(read.has("payment-signature")).toBe(true);
+  const allowed = new Set<string>([
+    ...REQUEST_HEADERS_READ,
+    "authorization", // GET /_fareseal/report bearer
+    "stripe-signature", // Stripe webhook route
+  ]);
+  expect([...read].filter((h) => !allowed.has(h as string))).toEqual([]);
+});

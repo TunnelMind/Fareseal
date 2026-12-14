@@ -62,6 +62,37 @@ export interface X402Adapter {
    * signature checked out. Required on mainnet (anything but base-sepolia).
    */
   settles?: boolean;
+  /**
+   * x402 v2 hooks, used only when `[toll.x402] v2_test_mode = true` (which
+   * config allows on base-sepolia only). @tunnelmindai/fareseal-adapter-x402
+   * exports them as `x402v2`.
+   */
+  v2?: X402V2Adapter;
+}
+
+/**
+ * x402 v2 (TEST MODE ONLY): the header spellings Cloudflare Monetization
+ * Gateway buyers use. A v2 payment is turned into the v1 X-PAYMENT value
+ * carrying the same signed authorization, and that goes through
+ * `verifyProof` like any other payment: v2 adds no second verifier.
+ */
+export interface X402V2Adapter {
+  /** The base64 `PAYMENT-REQUIRED` header value for this resource. */
+  paymentRequiredHeader(
+    cfg: FaresealConfig,
+    resource: string,
+    error?: string,
+  ): string;
+  /** A `PAYMENT-SIGNATURE` value as an X-PAYMENT value, or a named refusal. */
+  toV1Payment(
+    paymentSignature: string,
+    cfg: FaresealConfig,
+  ): { ok: true; xPayment: string } | { ok: false; reason: string };
+  /** The base64 `PAYMENT-RESPONSE` header value for a passed payment. */
+  paymentResponseHeader(
+    cfg: FaresealConfig,
+    result: { transaction: string; payer: string | null },
+  ): string;
 }
 
 export interface X402VerifyResult {
@@ -433,6 +464,8 @@ async function readCapped(resp: Response): Promise<string> {
 function requestFromContext(
   c: Context,
   clientIpOf?: (c: Context) => string | undefined,
+  /** x402 v2 test mode is wired; otherwise PAYMENT-SIGNATURE is not read. */
+  readV2 = false,
 ): PipelineRequest {
   // No default source: headers like cf-connecting-ip or x-forwarded-for are
   // client-forgeable unless a known edge sets them, so only the caller can
@@ -469,6 +502,9 @@ function requestFromContext(
       : {}),
     ...(header("x-payment") !== undefined
       ? { payment: header("x-payment") as string }
+      : {}),
+    ...(readV2 && header("payment-signature") !== undefined
+      ? { paymentSignature: header("payment-signature") as string }
       : {}),
     // `tollbooth-voucher` is the pre-rename name, read until 3.0.0; the new
     // header wins when both are present.
@@ -623,11 +659,33 @@ const PAYMENT_ERRORS: Record<string, string> = {
   // settlement answers; signing a new one could pay twice (R012 M2).
   "settle-unconfirmed":
     "settlement status unconfirmed; do not sign a new payment; the same payment may be retried, or contact the operator",
+  // x402 v2 test mode only (PAYMENT-SIGNATURE); never produced with it off.
+  "malformed-payment-signature": "malformed PAYMENT-SIGNATURE header",
+  "x402-version-mismatch":
+    "x402Version does not match the header (X-PAYMENT carries v1, PAYMENT-SIGNATURE v2)",
+  "two-payment-headers":
+    "send one payment header (X-PAYMENT or PAYMENT-SIGNATURE), not both",
+  "wrong-asset": "wrong asset",
+  "unsupported-transfer-method":
+    "unsupported assetTransferMethod (eip3009 only)",
 };
 
 // Rejections where the payer may already have paid (README table rows 2 and
 // 3a). Their 402 is error-only, see offerResponse.
 const MAYBE_PAID = new Set(["no-transaction-id", "settle-unconfirmed"]);
+// Refusals answered error-only even though nothing was paid: an offer beside
+// them would invite the payer to pick a header and sign again, when the fix
+// is to resend one of the payments it already has (Fable F4).
+const ERROR_ONLY = new Set([...MAYBE_PAID, "two-payment-headers"]);
+
+/** The `x402Version` a base64 JSON payment header claims; undefined if unreadable. */
+function x402VersionOf(header: string): unknown {
+  try {
+    return (JSON.parse(atob(header)) as { x402Version?: unknown })?.x402Version;
+  } catch {
+    return undefined;
+  }
+}
 
 export function paymentError(reason?: string): string {
   if (reason === undefined) return "payment rejected";
@@ -660,6 +718,40 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
     throw new Error(
       `verify-only x402 adapter refused on mainnet (network "${cfg.toll.x402.network}"): use a settling verifier or base-sepolia`,
     );
+  // Test mode is testnet-only. parseConfig refuses it elsewhere, but a
+  // FaresealConfig object is taken as given, so check again (Fable F2).
+  if (cfg.toll.x402.v2_test_mode && cfg.toll.x402.network !== "base-sepolia")
+    throw new Error(
+      `toll.x402.v2_test_mode: test mode runs on base-sepolia only (network is "${cfg.toll.x402.network}")`,
+    );
+  // x402 v2 test mode (config allows it on base-sepolia only). Asked for but
+  // not wired is an operator error at startup, like the mainnet refusal
+  // above, rather than a test that silently runs v1.
+  const v2Asked = Boolean(
+    options.x402 && cfg.toll.x402.enabled && cfg.toll.x402.v2_test_mode,
+  );
+  const v2 = v2Asked ? options.x402?.v2 : undefined;
+  if (v2Asked && v2 === undefined)
+    throw new Error(
+      "toll.x402.v2_test_mode needs the adapter's v2 hooks: pass x402: { buildOffer, verifyProof, v2: x402v2 }",
+    );
+  // Asked for, but x402 is off: test mode does nothing. Not an error (the
+  // operator may be switching rails), so a warning at startup (Opus O5).
+  if (cfg.toll.x402.v2_test_mode && !cfg.toll.x402.enabled)
+    console.warn(
+      "fareseal: toll.x402.v2_test_mode is set but toll.x402.enabled is false; x402 v2 test mode does nothing",
+    );
+  // Which payment header this request presented. With test mode off only
+  // X-PAYMENT exists, exactly as before; PAYMENT-SIGNATURE is not read.
+  const paymentVia = (c: Context): "v1" | "v2" | "both" | undefined => {
+    const v1Sent = c.req.header("x-payment") !== undefined;
+    const v2Sent =
+      v2 !== undefined && c.req.header("payment-signature") !== undefined;
+    if (v1Sent && v2Sent) return "both";
+    if (v1Sent) return "v1";
+    if (v2Sent) return "v2";
+    return undefined;
+  };
   const stats: Stats = {
     agents: new Map(),
     humansPassed: 0,
@@ -705,15 +797,14 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
     // money gets no offer at all: no x-payment-required, no accepts, no
     // options, no Stripe link. A client that acts on `accepts` without
     // reading the error text would sign a NEW payment and could pay twice.
-    if (
-      c.req.header("x-payment") !== undefined &&
-      rejected?.ok === false &&
-      rejected.reason !== undefined &&
-      MAYBE_PAID.has(rejected.reason)
-    ) {
+    const presented = paymentVia(c) !== undefined;
+    // Why the presented payment failed; undefined when none was presented.
+    const rejectedReason =
+      presented && rejected?.ok === false ? rejected.reason : undefined;
+    if (rejectedReason !== undefined && ERROR_ONLY.has(rejectedReason)) {
       c.header("cache-control", "no-store");
       return c.json(
-        { x402Version: 1, error: paymentError(rejected.reason) },
+        { x402Version: 1, error: paymentError(rejectedReason) },
         402,
       );
     }
@@ -728,13 +819,25 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
           // FR-003: say why a presented X-PAYMENT failed; with no header
           // the text stays the x402 v1 default.
           error:
-            c.req.header("x-payment") !== undefined &&
-            rejected?.ok === false &&
-            rejected.reason !== undefined
-              ? paymentError(rejected.reason)
+            rejectedReason !== undefined
+              ? paymentError(rejectedReason)
               : "X-PAYMENT header is required",
           accepts: [requirement],
         };
+      // x402 v2 test mode: the same offer in the header a v2 buyer reads
+      // first. The v1 body above is unchanged (http.md: "Response bodies are
+      // a server implementation concern").
+      if (v2)
+        c.header(
+          "payment-required",
+          v2.paymentRequiredHeader(
+            cfg,
+            resourceOf(c),
+            rejectedReason !== undefined
+              ? paymentError(rejectedReason)
+              : undefined,
+          ),
+        );
     }
     if (cfg.toll.stripe.enabled)
       c.header(
@@ -744,7 +847,7 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
     // A held early payment: tell the payer when the same payment can be
     // retried. Only here, so a 302 consequence never carries it.
     if (
-      c.req.header("x-payment") !== undefined &&
+      presented &&
       rejected?.ok === false &&
       Number.isSafeInteger(rejected.retryAfterS) &&
       (rejected.retryAfterS as number) > 0
@@ -802,7 +905,7 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
       (c.req.method === "GET" || c.req.method === "HEAD") &&
       routePath === ARRIVAL_PATH
     ) {
-      const req = requestFromContext(c, options.clientIp);
+      const req = requestFromContext(c, options.clientIp, v2 !== undefined);
       const nowS = options.nowS?.();
       // A signed request is not verified here: verification fetches the
       // signer's key directory, and an unauthenticated, uncounted GET must
@@ -831,6 +934,7 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
           req,
           { action: "pass", reason: "free-path", identity },
           verifiedPass(req, cfg) ?? { identity },
+          { x402v2: v2 !== undefined },
         ),
       );
     }
@@ -848,7 +952,11 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
       });
     }
 
-    const req = requestFromContext(c, options.clientIp);
+    const req = requestFromContext(c, options.clientIp, v2 !== undefined);
+    // x402 v2 test mode: a lone PAYMENT-SIGNATURE is this request's payment.
+    // Both headers stay X-PAYMENT in req.payment and are refused below.
+    const via = paymentVia(c);
+    if (via === "v2") req.payment = req.paymentSignature;
     // Missing pages are not sold. Observe charges nothing, so it skips this.
     if (
       options.exists &&
@@ -881,10 +989,57 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
             ...(x402
               ? {
                   verifyPayment: async (p: string) => {
-                    payment = await x402.verifyProof(p, cfg, {
+                    let xPayment = p;
+                    if (via === "both") {
+                      payment = {
+                        ok: false,
+                        payer: null,
+                        reason: "two-payment-headers",
+                      };
+                      return payment;
+                    }
+                    if (via === "v2" && v2) {
+                      // A pluggable hook: if it throws, fail CLOSED here.
+                      // Thrown out of decide(), it would reach the
+                      // fail-open wrapper and serve the page unpaid
+                      // (Fable F1).
+                      let converted: ReturnType<X402V2Adapter["toV1Payment"]>;
+                      try {
+                        converted = v2.toV1Payment(p, cfg);
+                      } catch {
+                        converted = {
+                          ok: false,
+                          reason: "malformed-payment-signature",
+                        };
+                      }
+                      if (!converted.ok) {
+                        payment = {
+                          ok: false,
+                          payer: null,
+                          reason: converted.reason,
+                        };
+                        return payment;
+                      }
+                      xPayment = converted.xPayment;
+                    }
+                    payment = await x402.verifyProof(xPayment, cfg, {
                       ...(nowS !== undefined ? { nowS } : {}),
                       resource: resourceOf(c),
                     });
+                    // Test mode: name the header the payer actually sent
+                    // (Opus O3). Off, `malformed` keeps its v1 meaning.
+                    if (v2 && payment.reason === "malformed") {
+                      if (via === "v2")
+                        payment = {
+                          ...payment,
+                          reason: "malformed-payment-signature",
+                        };
+                      else if (x402VersionOf(p) === 2)
+                        payment = {
+                          ...payment,
+                          reason: "x402-version-mismatch",
+                        };
+                    }
                     return payment;
                   },
                 }
@@ -1003,7 +1158,16 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
       await next();
       // x402 v1 settlement receipt. A local-only verifier has no on-chain
       // transaction, so `transaction` is "" there.
-      if (decision.reason === "paid" && payment?.ok)
+      if (decision.reason === "paid" && payment?.ok && via === "v2" && v2)
+        // x402 v2 test mode: the receipt where a v2 buyer reads it.
+        c.header(
+          "payment-response",
+          v2.paymentResponseHeader(cfg, {
+            transaction: payment.transaction ?? "",
+            payer: payment.payer,
+          }),
+        );
+      else if (decision.reason === "paid" && payment?.ok)
         c.header(
           "x-payment-response",
           btoa(

@@ -22,6 +22,7 @@ export const REQUEST_HEADERS_READ = [
   "signature-input",
   "signature-agent",
   "x-payment",
+  "payment-signature", // x402 v2 test mode only
   "fareseal-voucher",
   "tollbooth-voucher", // pre-rename alias, read until 3.0.0
 ] as const;
@@ -104,6 +105,8 @@ export function arrivalReading(
   req: PipelineRequest,
   decision: Decision,
   ordinary: Parameters<typeof keptFor>[0] = decision,
+  /** x402 v2 test mode is wired: PAYMENT-SIGNATURE is read (presence only). */
+  opts: { x402v2?: boolean } = {},
 ): ArrivalReading {
   const identity = decision.identity;
   const kept = keptFor(ordinary);
@@ -193,6 +196,21 @@ export function arrivalReading(
       "Web Bot Auth key directory lookup",
     ),
     secret("x-payment", "x402 payment verification", req.payment !== undefined),
+    // Read only in x402 v2 test mode; otherwise not even its presence.
+    opts.x402v2
+      ? secret(
+          "payment-signature",
+          "x402 v2 payment verification (test mode)",
+          req.paymentSignature !== undefined,
+        )
+      : {
+          name: "payment-signature",
+          value: null,
+          read: "not read",
+          used_for: "nothing (x402 v2 test mode is off)",
+          kept: "no",
+          present: false,
+        },
     secret("fareseal-voucher", "voucher spend", req.voucher !== undefined),
     // pre-rename alias, still read until 3.0.0
     secret("tollbooth-voucher", "voucher spend", req.voucher !== undefined),

@@ -110,6 +110,25 @@ describe("arrivalReading", () => {
     expect(row(r, "signature-agent").value).toBe(curl.signatureAgent);
   });
 
+  it("O2: PAYMENT-SIGNATURE is presence only in x402 v2 test mode, not read otherwise", () => {
+    const req = { ...curl, paymentSignature: "secret-v2-payment" };
+    const on = arrivalReading(req, anon, anon, { x402v2: true });
+    expect(row(on, "payment-signature")).toMatchObject({
+      value: null,
+      read: "presence only",
+      present: true,
+      kept: "no",
+    });
+    expect(JSON.stringify(on)).not.toContain("secret-v2-payment");
+    const off = arrivalReading(req, anon);
+    expect(row(off, "payment-signature")).toMatchObject({
+      value: null,
+      read: "not read",
+      present: false,
+    });
+    expect(JSON.stringify(off)).not.toContain("secret-v2-payment");
+  });
+
   it("a cookie is read for presence only, its value never", () => {
     expect(row(arrivalReading(browser, human), "cookie")).toMatchObject({
       value: null,

@@ -125,6 +125,9 @@ window = "10m"
 network = "base-sepolia"          # testnet example
 pay_to = "0xYOUR_ADDRESS"
 skew_tolerance = "60s"            # default; client clock drift accepted on validAfter/validBefore
+# v2_test_mode = false            # TEST MODE ONLY, base-sepolia only: also speak x402 v2
+                                  # (PAYMENT-REQUIRED / PAYMENT-SIGNATURE / PAYMENT-RESPONSE);
+                                  # see docs/x402-v2-cloudflare-diff.md
 
 [toll.stripe]                     # optional second rail: prepaid vouchers
 enabled = true
@@ -262,6 +265,16 @@ payTo`, `authorization expired`, `nonce already used`); with no header it is
 `cache-control: no-store`. A paid response carries `X-PAYMENT-RESPONSE`:
 base64 JSON `{success, transaction, network, payer}` (`transaction` is `""`
 when only local verification ran, with no settle step).
+
+**x402 v2, test mode only.** With `v2_test_mode = true` under `[toll.x402]`
+(refused on any network but `base-sepolia`), each offer 402 also carries a
+base64 `PAYMENT-REQUIRED` header (`x402Version: 2`, CAIP-2 `eip155:84532`,
+`amount`), a `PAYMENT-SIGNATURE` header is accepted as the payment, and a v2
+payer's 200 carries `PAYMENT-RESPONSE`. The body above does not change. The
+adapter must be wired with its v2 hooks:
+`x402: { buildOffer, verifyProof, v2: x402v2 }` (the Cloudflare binding does
+this itself). Why, and every difference from the spec and from Cloudflare's
+Monetization Gateway: [docs/x402-v2-cloudflare-diff.md](docs/x402-v2-cloudflare-diff.md).
 
 **Deprecated:** the `x-payment-required` response header (the same
 requirement as `accepts[0]`, as JSON) is kept for one release cycle and will

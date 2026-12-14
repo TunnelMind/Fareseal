@@ -32,7 +32,11 @@
  * Your `config` builder may read any further vars of its own (report
  * tokens, prices) — its output is part of the cache key.
  */
-import { buildOffer, verifyProof } from "@tunnelmindai/fareseal-adapter-x402";
+import {
+  buildOffer,
+  verifyProof,
+  x402v2,
+} from "@tunnelmindai/fareseal-adapter-x402";
 import {
   ConfigError,
   canonicalize,
@@ -839,6 +843,10 @@ export function createPagesMiddleware(
                 // Passes only on a settled payment (an empty token fails
                 // closed), so mainnet is allowed.
                 settles: true,
+                // Read only under [toll.x402] v2_test_mode (base-sepolia
+                // only): a v2 payment reaches the settle route as the v1
+                // X-PAYMENT value with the same signed authorization.
+                v2: x402v2,
               },
             }
           : {}),
