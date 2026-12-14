@@ -185,6 +185,69 @@ describe("x402 v2 test mode - hono", () => {
     );
   });
 
+  it("N1: a paymentRequiredHeader hook that throws leaves the header out; still the v1 402, never the page", async () => {
+    const a = new Hono();
+    a.use(
+      fareseal({
+        config: TOLL(true),
+        x402: {
+          buildOffer,
+          verifyProof,
+          v2: {
+            ...x402v2,
+            paymentRequiredHeader: () => {
+              throw new Error("boom");
+            },
+          },
+        },
+        nowS: () => NOW,
+      }),
+    );
+    a.get("*", (c) => c.text("content"));
+    // Unpaid, and with a refused v1 payment (the hook is called with an error).
+    const cases: Record<string, string>[] = [
+      {},
+      { "x-payment": "bm90LWpzb24=" },
+    ];
+    for (const extra of cases) {
+      const r = await a.request("http://example.com/article", {
+        headers: { ...curl, ...extra },
+      });
+      expect(r.status).toBe(402);
+      expect(r.headers.get("payment-required")).toBeNull();
+      const body = (await r.json()) as {
+        x402Version: number;
+        accepts: unknown[];
+      };
+      expect(body.x402Version).toBe(1);
+      expect(body.accepts).toHaveLength(1);
+    }
+  });
+
+  it("N2: an X-PAYMENT over the 8192-char cap is not decoded for the version remap", async () => {
+    // base64 of {"x402Version":2,"pad":"aaa..."}: 6144 JSON bytes encode to
+    // exactly 8192 chars; 6147 to 8196.
+    const head = '{"x402Version":2,"pad":"';
+    const sized = (jsonLen: number) =>
+      btoa(`${head}${"a".repeat(jsonLen - head.length - 2)}"}`);
+    const atCap = sized(6144);
+    const overCap = sized(6147);
+    expect(atCap.length).toBe(8192);
+    expect(overCap.length).toBe(8196);
+    const errorFor = async (xPayment: string) => {
+      const r = await app(true).request("http://example.com/article", {
+        headers: { ...curl, "x-payment": xPayment },
+      });
+      expect(r.status).toBe(402);
+      return ((await r.json()) as { error: string }).error;
+    };
+    // At the cap the adapter decoded it, so the remap may too.
+    expect(await errorFor(atCap)).toMatch(/^x402Version does not match/);
+    // Over the cap (and at 27 KB) the adapter refused it unread; so does the remap.
+    expect(await errorFor(overCap)).toBe("malformed X-PAYMENT header");
+    expect(await errorFor(sized(20736))).toBe("malformed X-PAYMENT header");
+  });
+
   it("O2: the arrival route shows PAYMENT-SIGNATURE presence in test mode, never its value", async () => {
     const r = await app(true).request("http://example.com/_fareseal/arrival", {
       headers: { ...curl, "payment-signature": "c2VjcmV0LXYy" },
