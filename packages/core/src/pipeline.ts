@@ -25,7 +25,8 @@ export interface PipelineRequest {
   signature?: string;
   signatureInput?: string;
   signatureAgent?: string;
-  /** X-PAYMENT header, verbatim, when the client is retrying with proof. */
+  /** X-PAYMENT header, verbatim, when the client is retrying with proof
+   *  (PAYMENT-SIGNATURE instead, verbatim, in x402 v2 test mode). */
   payment?: string;
   /** Fareseal-Voucher header, verbatim. */
   voucher?: string;

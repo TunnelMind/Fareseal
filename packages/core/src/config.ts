@@ -61,6 +61,14 @@ const x402Schema = z
      * facilitator applies its own clock. Offers still advertise 300 s.
      */
     skew_tolerance: duration("60s"),
+    /**
+     * TEST MODE ONLY (base-sepolia, refused on any other network): also speak
+     * x402 v2 as Cloudflare's Monetization Gateway buyers do - a
+     * PAYMENT-REQUIRED header on every 402, PAYMENT-SIGNATURE accepted as the
+     * payment, PAYMENT-RESPONSE on the paid answer. Off by default; with it
+     * off nothing on the wire changes. See docs/x402-v2-cloudflare-diff.md.
+     */
+    v2_test_mode: z.boolean().prefault(false),
   })
   .prefault({});
 
@@ -169,6 +177,19 @@ function tollModeProblems(cfg: FaresealConfig): string[] {
 }
 
 /**
+ * x402 v2 is test mode only until the money ADR is accepted: it may run on
+ * the testnet, never where a payment moves real money. Checked in every
+ * mode, so an observe-mode file cannot carry a mainnet test flag into toll.
+ */
+function x402TestModeProblems(cfg: FaresealConfig): string[] {
+  if (cfg.toll.x402.v2_test_mode && cfg.toll.x402.network !== "base-sepolia")
+    return [
+      `toll.x402.v2_test_mode: test mode runs on base-sepolia only (network is "${cfg.toll.x402.network}")`,
+    ];
+  return [];
+}
+
+/**
  * Parse and validate TOML config source. Throws ConfigError naming every
  * offending key (AC-1.3); returns the complete config with plan §5 defaults
  * applied for every omitted key (FR-10).
@@ -190,7 +211,10 @@ export function parseConfig(source: string): FaresealConfig {
     });
     throw new ConfigError(`invalid config: ${issues.join("; ")}`);
   }
-  const problems = tollModeProblems(result.data);
+  const problems = [
+    ...x402TestModeProblems(result.data),
+    ...tollModeProblems(result.data),
+  ];
   if (problems.length > 0)
     throw new ConfigError(`invalid config: ${problems.join("; ")}`);
   return result.data;

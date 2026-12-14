@@ -107,3 +107,19 @@ export function freshKeyPayment(
   }
   throw new Error("no recovery bit matched");
 }
+
+/** Sign an arbitrary 32-byte digest as PAYER (wallet style, v = 27/28). */
+export function signDigestAsPayer(digest: Uint8Array): string {
+  const rs = secp256k1.sign(digest, PRIV, { prehash: false });
+  for (const rec of [0, 1]) {
+    const candidate = secp256k1.Signature.fromBytes(
+      rs,
+      "compact",
+    ).addRecoveryBit(rec);
+    if (
+      ethAddressOf(candidate.recoverPublicKey(digest).toBytes(false)) === PAYER
+    )
+      return `0x${bytesToHex(rs)}${(27 + rec).toString(16)}`;
+  }
+  throw new Error("no recovery bit matched");
+}

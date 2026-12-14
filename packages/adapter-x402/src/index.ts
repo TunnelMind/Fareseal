@@ -283,3 +283,204 @@ export function verifyProof(
   if (payer !== auth.from.toLowerCase()) return fail("signer-mismatch");
   return { ok: true, payer };
 }
+
+// ---------------------------------------------------------------------------
+// x402 v2, TEST MODE ONLY (`[toll.x402] v2_test_mode`, base-sepolia only).
+//
+// What Cloudflare's Monetization Gateway buyers speak: the challenge in a
+// base64 `PAYMENT-REQUIRED` header, the payment in `PAYMENT-SIGNATURE`, the
+// receipt in `PAYMENT-RESPONSE` (x402-foundation/x402 specs/transports-v2/
+// http.md). Nothing here verifies money on its own: a v2 payment is checked
+// against our own offer, then turned into the v1 X-PAYMENT value carrying
+// the SAME signed EIP-3009 authorization, and that value goes through
+// verifyProof (and, on Cloudflare, the unchanged settle route) exactly as a
+// v1 payment does. The signed bytes are identical in both versions (v2 spec
+// 5.2.2: "EIP-3009 authorization parameters"), so the signature check, the
+// amount, the window and the single-use nonce are the v1 checks, unchanged.
+// ---------------------------------------------------------------------------
+
+/** CAIP-2 ids for our v1 network names (x402 v2 spec 11.1). */
+export const CAIP2: Record<(typeof X402_NETWORKS)[number], string> = {
+  "base-sepolia": "eip155:84532",
+  base: "eip155:8453",
+};
+
+/** v2 `ResourceInfo` (v2 spec 5.1.2), the fields fareseal fills. */
+export interface ResourceInfoV2 {
+  url: string;
+  description: string;
+  mimeType: string;
+}
+
+/** One v2 `PaymentRequirements` entry (v2 spec 5.1.2). */
+export interface X402RequirementV2 {
+  scheme: "exact";
+  network: string;
+  amount: string;
+  asset: string;
+  payTo: string;
+  maxTimeoutSeconds: number;
+  extra: { name: string; version: string };
+}
+
+/** The decoded `PAYMENT-REQUIRED` header (v2 spec 5.1). */
+export interface PaymentRequiredV2 {
+  x402Version: 2;
+  error: string;
+  resource: ResourceInfoV2;
+  accepts: X402RequirementV2[];
+}
+
+/** The decoded `PAYMENT-SIGNATURE` header (v2 spec 5.2), exact EVM scheme. */
+export interface PaymentPayloadV2 {
+  x402Version: 2;
+  resource?: ResourceInfoV2;
+  accepted: X402RequirementV2 & { extra?: Record<string, unknown> };
+  payload: { signature: string; authorization: TransferAuthorization };
+  extensions?: Record<string, unknown>;
+}
+
+/** The v2 default `error` when no payment was presented (http.md example). */
+export const PAYMENT_SIGNATURE_REQUIRED =
+  "PAYMENT-SIGNATURE header is required";
+
+/** base64 of UTF-8 JSON: what every v2 header carries. */
+export function encodeHeaderJson(value: unknown): string {
+  const bytes = new TextEncoder().encode(JSON.stringify(value));
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+/** The v2 `PaymentRequired` for one resource: the v1 offer's price and terms. */
+export function buildPaymentRequiredV2(
+  cfg: FaresealConfig,
+  resource: string,
+  error: string = PAYMENT_SIGNATURE_REQUIRED,
+): PaymentRequiredV2 {
+  const { requirement } = buildOffer(cfg, resource);
+  return {
+    x402Version: 2,
+    error,
+    resource: {
+      url: requirement.resource,
+      description: requirement.description,
+      mimeType: requirement.mimeType,
+    },
+    accepts: [
+      {
+        scheme: "exact",
+        network: CAIP2[cfg.toll.x402.network],
+        amount: requirement.maxAmountRequired,
+        asset: requirement.asset,
+        payTo: requirement.payTo,
+        maxTimeoutSeconds: requirement.maxTimeoutSeconds,
+        extra: requirement.extra,
+      },
+    ],
+  };
+}
+
+export type V2ToV1Result =
+  | { ok: true; xPayment: string }
+  | { ok: false; reason: string };
+
+const isObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+/**
+ * A `PAYMENT-SIGNATURE` value -> the X-PAYMENT value carrying the same signed
+ * authorization, after checking what the buyer says it accepted against our
+ * own offer. Never throws. The header names the version (ADR-038 sec. 2):
+ * a v1 payload here is refused, never quietly accepted.
+ */
+export function v2PaymentToV1(
+  paymentSignature: string,
+  cfg: FaresealConfig,
+): V2ToV1Result {
+  const fail = (reason: string): V2ToV1Result => ({ ok: false, reason });
+  if (paymentSignature.length > MAX_X_PAYMENT_CHARS)
+    return fail("malformed-payment-signature");
+  let p: unknown;
+  try {
+    p = JSON.parse(atob(paymentSignature));
+  } catch {
+    return fail("malformed-payment-signature");
+  }
+  if (!isObject(p)) return fail("malformed-payment-signature");
+  if (p.x402Version === 1) return fail("x402-version-mismatch");
+  if (p.x402Version !== 2) return fail("malformed-payment-signature");
+  const accepted = p.accepted;
+  const inner = p.payload;
+  if (
+    !isObject(accepted) ||
+    !isObject(inner) ||
+    accepted.scheme !== "exact" ||
+    typeof accepted.network !== "string" ||
+    typeof accepted.payTo !== "string" ||
+    typeof accepted.asset !== "string" ||
+    typeof inner.signature !== "string" ||
+    !isObject(inner.authorization)
+  )
+    return fail("malformed-payment-signature");
+  const net = networkOf(cfg.toll.x402.network);
+  if (accepted.network !== CAIP2[cfg.toll.x402.network])
+    return fail("network-mismatch");
+  if (accepted.payTo.toLowerCase() !== cfg.toll.x402.pay_to.toLowerCase())
+    return fail("wrong-recipient");
+  if (accepted.asset.toLowerCase() !== net.asset.toLowerCase())
+    return fail("wrong-asset");
+  // exact EVM: an absent method means eip3009; any other (permit2, erc7710)
+  // signs a different payload this adapter cannot check.
+  const method = isObject(accepted.extra)
+    ? accepted.extra.assetTransferMethod
+    : undefined;
+  if (method !== undefined && method !== "eip3009")
+    return fail("unsupported-transfer-method");
+  const v1: PaymentPayload = {
+    x402Version: 1,
+    scheme: "exact",
+    network: cfg.toll.x402.network,
+    payload: {
+      signature: inner.signature,
+      authorization: inner.authorization as unknown as TransferAuthorization,
+    },
+  };
+  return { ok: true, xPayment: encodePayment(v1) };
+}
+
+/** The v2 `SettlementResponse` for a passed payment (v2 spec 5.3). */
+export function paymentResponseV2(
+  cfg: FaresealConfig,
+  result: { transaction: string; payer: string | null },
+): {
+  success: true;
+  transaction: string;
+  network: string;
+  payer: string | null;
+} {
+  return {
+    success: true,
+    transaction: result.transaction,
+    network: CAIP2[cfg.toll.x402.network],
+    payer: result.payer,
+  };
+}
+
+/**
+ * The v2 hooks in the shape @tunnelmindai/fareseal-hono's `X402Adapter.v2`
+ * expects. Pass as `x402: { buildOffer, verifyProof, v2: x402v2 }`; used only
+ * when `[toll.x402] v2_test_mode = true`.
+ */
+export const x402v2 = {
+  paymentRequiredHeader: (
+    cfg: FaresealConfig,
+    resource: string,
+    error?: string,
+  ): string => encodeHeaderJson(buildPaymentRequiredV2(cfg, resource, error)),
+  toV1Payment: v2PaymentToV1,
+  paymentResponseHeader: (
+    cfg: FaresealConfig,
+    result: { transaction: string; payer: string | null },
+  ): string => encodeHeaderJson(paymentResponseV2(cfg, result)),
+};
