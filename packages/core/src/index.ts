@@ -33,6 +33,17 @@ export {
 export type { OfferState } from "./ledger.js";
 export { OfferLedger } from "./ledger.js";
 export { NonceCache } from "./nonce.js";
+export type { BindingInput } from "./paid.js";
+export {
+  bindingInput,
+  CLAIM_TOKEN,
+  claimHash,
+  parseContentDigest,
+  requestBinding,
+  requestBindingInputOf,
+  sha256Id,
+  thumbprintOfKey,
+} from "./paid.js";
 export type {
   Decision,
   Identity,
@@ -41,6 +52,7 @@ export type {
   PipelineDeps,
   PipelineRequest,
   VerifyPayment,
+  VerifyPaymentResult,
 } from "./pipeline.js";
 export {
   buildOfferBody,
