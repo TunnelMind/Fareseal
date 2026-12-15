@@ -16,7 +16,7 @@ import {
   UNCHARGED_PER_PAYMENT,
 } from "@tunnelmindai/fareseal-hono";
 import { Hono } from "hono";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { FakeArbiter, TX_A } from "../../hono/test/fixtures/arbiter.js";
 import { createPagesMiddleware } from "../src/index.js";
 import { agent, toml } from "./helpers.js";
@@ -861,8 +861,11 @@ for (const [name, make] of ADAPTERS) {
       expect(cb.accepts).toBeUndefined();
       expect(cb.error).toMatch(/cooling down|retry the same payment/);
 
+      // Drain the settle bucket (20 tokens, 5/s) with operator faults. The
+      // clock is frozen so a slow runner cannot refill it mid-drain (CI
+      // failed here once on c7f96c2: 25 sends took over a second).
+      vi.useFakeTimers({ toFake: ["Date"] });
       const t = make();
-      // Drain the settle bucket (20 tokens, 5/s) with operator faults.
       for (let i = 0; i < 25; i++) {
         t.arb.queue("verify", {
           status: "ok",
@@ -878,6 +881,7 @@ for (const [name, make] of ADAPTERS) {
       const bb = await bodyOf(busy);
       expect(bb.accepts).toBeUndefined();
       expect(bb.error).toMatch(/settlement is busy/);
+      vi.useRealTimers();
     });
 
     it("F4 P-L1: this isolate's own already-settled memory enters the retry path at the lookup", async () => {
@@ -1023,6 +1027,11 @@ for (const [name, make] of ADAPTERS) {
 // binding's verifyLocal is the package's verifyProof, never operator code;
 // makeArbiterClient is the client itself. Every other throw case runs on both
 // adapters in paid-faults.test.ts.
+// A test that freezes Date never leaks it into the next one.
+afterEach(() => {
+  vi.useRealTimers();
+});
+
 describe("spec 187 (hono only)", () => {
   it("F1(c)/F5: an error handler that answers 200 while c.error is set is withheld: handler-error", async () => {
     const arb = new FakeArbiter();
