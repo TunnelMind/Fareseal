@@ -43,6 +43,15 @@ it("F9: every agent-facing reason is in the docs table and has its own text", ()
     "GET content over 32 MiB cannot be bought",
     "Broken state",
     "retry_runs",
+    // Fix round 1 on #25/#26.
+    "Settings > Runtime > Fail open / closed",
+    "requestSignal",
+    "enable_request_signal",
+    "2026-11-17",
+    "clientIp",
+    "name a 2xx that never reached the client",
+    "receiptsOwed",
+    "are data-api work",
   ])
     expect(doc).toContain(point);
 });

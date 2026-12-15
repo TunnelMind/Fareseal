@@ -1,7 +1,7 @@
 // Spec 187 F6: every statement core builds verifies with the spec's reference
 // verifier (test/vendor/spec187-verify.mjs, byte-identical to
 // tunnelmind-spec ccf6f153 contracts/verify.mjs), and every commitment opens
-// with the salts handed back. Keys are generated per run: TEST-ONLY.
+// with the salts handed back. Signed with the spec's pinned TEST-ONLY key.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
@@ -15,6 +15,7 @@ import {
   publicKeyOf,
   toBase64Url,
 } from "../src/index.js";
+import { SPEC187_KEY } from "./fixtures/spec187-key.js";
 import {
   commitment,
   LABELS,
@@ -25,8 +26,9 @@ const enc = new TextEncoder();
 const KID = "tm-fareseal-receipt-TEST-ONLY";
 const ISS = "https://fareseal.test/TEST-ONLY";
 
-async function testKey() {
-  const secret = generateSecretKey();
+/** The spec's pinned TEST-ONLY key (Opus L2 on #26); `false`: a fresh one. */
+async function testKey(pinned = true) {
+  const secret = pinned ? SPEC187_KEY.secret : generateSecretKey();
   const pub = toBase64Url(await publicKeyOf(secret));
   return {
     key: { secret, kid: KID, iss: ISS },
@@ -176,7 +178,7 @@ describe("spec 187 F6: paid receipts verify with the reference verifier", () => 
 
   it("a statement signed by another key is refused by the pinned set", async () => {
     const { key } = await testKey();
-    const other = await testKey();
+    const other = await testKey(false);
     const r = await buildPaidReceipt(input(), key);
     expect(verifyPaidStatement(r.statement, other.trusted)).toEqual({
       ok: false,

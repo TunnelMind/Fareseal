@@ -984,7 +984,20 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
     console.warn(
       "fareseal: an arbiter is configured but x402 is not enabled; settle after serve does nothing",
     );
-  const receiptHooks = flow ? options.paidReceipts : undefined;
+  // III.10 (Opus L1 / Fable L1 on #26): a receipt key is never the site key.
+  // Compared as decoded key bytes; equal keys write no paid receipt.
+  const sameKey = (a: Uint8Array, b: Uint8Array): boolean =>
+    a.length === b.length && a.every((x, i) => x === b[i]);
+  const receiptKeyIsSiteKey =
+    options.paidReceipts !== undefined &&
+    options.siteKeys !== undefined &&
+    sameKey(options.paidReceipts.key.secret, options.siteKeys.secret);
+  if (receiptKeyIsSiteKey)
+    console.error(
+      "fareseal: the paid receipt key equals the site key; paid receipts need a separate key (III.10); none written",
+    );
+  const receiptHooks =
+    flow && !receiptKeyIsSiteKey ? options.paidReceipts : undefined;
   const receiptCounters: PaidReceiptCounters | undefined = receiptHooks
     ? (receiptHooks.counters ?? newPaidReceiptCounters())
     : undefined;

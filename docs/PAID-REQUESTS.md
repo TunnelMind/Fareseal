@@ -30,10 +30,12 @@ Hono:
 ```ts
 fareseal({
   config,
+  clientIp: (c) => /* your edge's client IP header */,
   x402: { buildOffer, verifyProof, settles: true },
   arbiter: {
     client: makeArbiterClient({ url, token, fetch }),
     verifyLocal: verifyProof,
+    requestSignal: "fires-on-disconnect", // required: see below
     // handlerBudgetMs: 10_000,       // 1 000-60 000
     // maxResponseBytes: 8 * 1024 ** 2, // at most 32 MiB
   },
@@ -41,8 +43,32 @@ fareseal({
 });
 ```
 
-Cloudflare Pages: `createPagesMiddleware({ config, arbiter: { url }, binding })`.
-The arbiter's bearer is `FARESEAL_SETTLE_TOKEN`.
+Cloudflare Pages: `createPagesMiddleware({ config, arbiter: { url,
+requestSignal: "fires-on-disconnect" }, binding })`. The arbiter's bearer is
+`FARESEAL_SETTLE_TOKEN`.
+
+**`requestSignal` is required.** Fareseal leaves `served` unset when the
+client is gone after the settle, so the agent's retry is served; it learns the
+client is gone from the incoming request's `signal`. A runtime whose signal
+never fires would mark `served` for a client that has left: paid, never
+served. So arbiter mode refuses to start without `requestSignal:
+"fires-on-disconnect"` (Hono throws at construction; Pages is in its broken
+state: a payment header gets 503, `/robots.txt` passes). Set it only when it
+is true:
+
+- **Cloudflare Workers and Pages:** a compatibility date of **2026-11-17 or
+  later** (the `enable_request_signal` flag is on by default from then), or
+  the `enable_request_signal` compatibility flag on an earlier date, and not
+  `disable_request_signal`.
+- **Node (`@hono/node-server`), Bun, Deno:** the request signal aborts on a
+  client disconnect.
+
+**`clientIp` (Hono).** The request-mismatch throttle keys on the client: a
+verified Web Bot Auth key when there is one, else the IP from `clientIp`,
+else one key shared by every anonymous client of the isolate. Without
+`clientIp`, one anonymous observer's mismatches throttle every anonymous
+payer of that isolate (error-only, retry later); Fareseal warns at startup.
+The Pages binding reads `cf-connecting-ip`.
 
 ### Limits and budgets
 
@@ -54,7 +80,8 @@ The arbiter's bearer is `FARESEAL_SETTLE_TOKEN`.
 | Reservation TTL | handler budget + 25 s + 20 s | a second copy of one payment in one isolate gets `payment-in-use` |
 | Held response | 8 MiB default, at most 32 MiB; 64 MiB per isolate | **GET content over 32 MiB cannot be bought in this build** |
 | Uncharged passes (3xx, 304, 4xx) | 3 per payment; 20 per payer per 10 min per isolate | separate from the failure cooldown, so honest 404s never lock a wallet out; 5xx is not counted |
-| Request mismatches | 10 per client (IP, verified key) per 10 min per isolate | NOT MEASURED; never per payer, so an observer cannot lock the payer out |
+| Request mismatches | 10 per client per 10 min per isolate (the verified key; else the IP; else one shared anonymous key) | NOT MEASURED; never per payer, so an observer cannot lock the payer out, and a shared IP never throttles a verified key |
+| Retry slot lease | handler budget + 50 s (two arbiter calls of 20 s, plus 10 s) | covers the `served` and slot `return` calls after the handler |
 | Retry runs that found the client gone | 3 per settled payment | then `retry-limit` |
 
 There is no after-stream settle: every paid GET is buffered.
@@ -160,10 +187,21 @@ Auth identity or a `Fareseal-Claim` token for paid requests.**
 - **Broken state.** While Fareseal's state cannot be built (a bad config, a
   missing binding), a request with a payment header gets 503, except
   `/robots.txt`, which always passes.
-- **Pages over-quota.** When a Pages project runs over its Functions quota,
-  Cloudflare can serve requests without running Functions; Fareseal then does
-  not run and paid content is served unpaid. **Set the over-quota behaviour
-  to fail closed for a site with paid routes.**
+- **Pages over-quota.** On the Workers Free plan, once a Pages project's
+  daily Functions requests are used up, Cloudflare applies the project's
+  **Settings > Runtime > Fail open / closed** setting (dashboard: Workers &
+  Pages > your project). *Fail open* serves static assets without running
+  Functions: Fareseal does not run, so paid content is served unpaid (no
+  payment moves). *Fail closed* returns an error page instead. **Set it to
+  Fail closed for a site with paid routes**, or move to Workers Paid, which
+  has no daily request limit.
+- **Request signal.** See *`requestSignal` is required* above: on a runtime
+  whose signal never fires, an abort after the settle would be marked
+  `served`, which is why arbiter mode will not start without it.
+- **A definite `already-served` after this request's own settle** withholds
+  the response (`already-served`); only a throw or an unreadable `served`
+  answer still releases it (the point of no return). Another request with the
+  same binding was served.
 
 ## Paid receipts (optional, off by default)
 
@@ -172,18 +210,36 @@ all three off, and Fareseal holds no datastore of its own.
 
 - **Writer.** One `fareseal.paid_request/1` Signed Statement per settled
   payment (COSE_Sign1, content type `application/vnd.tunnelmind.fareseal+json`),
-  signed in `waitUntil` after the response with **the receipt key, never the
-  site key** (constitution III.10). On Cloudflare the key is
-  `FARESEAL_RECEIPT_KEY`; equal to `FARESEAL_SITE_KEY`, nothing is written. A
-  receipt is written when this request's settle answered `settled`, also when
-  the client left first; never for a non-2xx or a failed settle.
+  signed with **the receipt key, never the site key** (constitution III.10).
+  On Cloudflare the key is `FARESEAL_RECEIPT_KEY`; on Hono,
+  `paidReceipts.key`. Either one equal to the site key, compared as decoded
+  key bytes, writes nothing (serving is unchanged).
+- **When the writer starts.** At the settle answer, inside the promise the
+  runtime keeps alive (`waitUntil`), **before** `served` and the release: the
+  money moved, so the receipt is written even when the client left first, or
+  when the response is then withheld (a definite `already-served`). **A
+  receipt can therefore name a 2xx that never reached the client.** It names
+  the status the origin answered, which is the status the agent receives when
+  the response is released (204 and 205 included). Never for a non-2xx or a
+  failed settle.
+- **A settle in doubt that lands later.** After a settle timeout the row is
+  resolved by a later verify or lookup, and only that call carries
+  `receipt_logged`. The isolate that made it owes the receipt and writes it
+  at the first 2xx a retry run there holds (counters `receiptsOwed` and
+  `receiptsOwedWritten` on the flow). **Gap:** if no retry in that isolate
+  ever holds a 2xx (the isolate is recycled, or the agent never retries
+  there), that payment has no paid receipt; `receiptsOwed -
+  receiptsOwedWritten` counts the ones still owed per isolate.
 - **Store.** `store(receipt_id, {statement, salts, payer, transaction,
   request, digest})`. **With the store off and the writer on, the commitments
   can never be opened: the salts are gone.**
 - **Log.** One POST of the statement to your log door: 201/202 is logged; an
   identical-duplicate answer (`isDuplicate`, default a 409 mentioning
   "duplicate") counts as logged; anything else is retried 3 times with
-  backoff and then counted unsealed.
+  backoff and then counted unsealed. **Not yet checked against a real log
+  door:** the door's dispatch on `v` and its refusal of an unknown `v` (spec
+  187 F8), and the default `isDuplicate`, are data-api work; switch receipts
+  on only after that lands.
 
 The body digest comes only from the origin's `Content-Digest` (`sha-256`
 member); Fareseal never reads the body. A missing or malformed header gives a

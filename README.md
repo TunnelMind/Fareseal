@@ -441,7 +441,9 @@ the arrival request itself. `kept` comes from the same rule the agent ledger use
 
 <!-- DRAFT: agent-written; Josh rewrites public prose. -->
 With an F0 settle arbiter configured (`arbiter` in the Hono options,
-`arbiter: { url }` on Pages), a paid GET is served first and settled only
+`arbiter: { url, requestSignal }` on Pages; `requestSignal` says the runtime
+aborts the request signal on a client disconnect, which Cloudflare does from
+compatibility date 2026-11-17 or with `enable_request_signal`), a paid GET is served first and settled only
 after the site answers 2xx: a site error is never charged. Other methods are
 settled before the handler through the same arbiter row. Without an arbiter
 nothing changes. Optional paid-request receipts (`paidReceipts`, off by

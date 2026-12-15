@@ -1,17 +1,16 @@
 // Spec 187 F6 (hono): the optional receipt hooks. Off by default; with them
 // on, one receipt per settled payment, verifying with the spec's reference
-// verifier against a TEST-ONLY receipt key generated per run; a store or log
+// verifier against the spec's pinned TEST-ONLY receipt key; a store or log
 // failure never touches the response or the settle.
 import { buildOffer, verifyProof } from "@tunnelmindai/fareseal-adapter-x402";
 import {
   canonicalize,
   FARESEAL_CTY,
-  generateSecretKey,
   publicKeyOf,
   toBase64Url,
 } from "@tunnelmindai/fareseal-core";
 import { Hono } from "hono";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   makeAuth,
   PAY_TO,
@@ -19,6 +18,10 @@ import {
   payment,
   signAuth,
 } from "../../adapter-x402/test/fixtures/payment.js";
+import {
+  SPEC187_KEY,
+  SPEC187_TRUSTED,
+} from "../../core/test/fixtures/spec187-key.js";
 import {
   dirWith,
   makeAgent,
@@ -67,9 +70,11 @@ async function setup(
       headers: { "content-digest": `sha-256=:${DIGEST_B64}:` },
     }),
   hooksOn = true,
+  extra: { arb?: FakeArbiter; siteSecret?: Uint8Array } = {},
 ) {
   const bot = await makeAgent();
-  const secret = generateSecretKey();
+  // The spec's pinned TEST-ONLY key (Opus L2 on #26).
+  const secret = SPEC187_KEY.secret;
   const trusted = [
     {
       kid: KID,
@@ -79,7 +84,7 @@ async function setup(
       public_key: toBase64Url(await publicKeyOf(secret)),
     },
   ];
-  const arb = new FakeArbiter();
+  const arb = extra.arb ?? new FakeArbiter();
   const stored: { id: string; rec: PaidReceiptStoreRecord }[] = [];
   const posts: Uint8Array[] = [];
   const counters = newPaidReceiptCounters();
@@ -114,6 +119,14 @@ async function setup(
         verifyLocal: verifyProof,
         requestSignal: "fires-on-disconnect",
       },
+      ...(extra.siteSecret
+        ? {
+            siteKeys: {
+              secret: extra.siteSecret,
+              pub: await publicKeyOf(extra.siteSecret),
+            },
+          }
+        : {}),
       ...(hooksOn ? { paidReceipts: hooks } : {}),
     }),
   );
@@ -311,5 +324,107 @@ describe("spec 187 F6 paid receipts (hono)", () => {
     const s = await setup({ routePolicyId: (p) => p });
     expect((await s.send(pay())).status).toBe(200);
     expect(s.counters).toMatchObject({ written: 0, skipped: 1 });
+  });
+
+  it("M1 on #26 (the Opus probe P4): a settle that timed out and landed later gets its paid receipt in the isolate that resolves it", async () => {
+    const arb = new FakeArbiter();
+    const a = await setup({}, undefined, true, { arb });
+    const p = pay();
+    // A's settle moves the money but its answer is lost: unknown. (Each
+    // setup() is a new agent key, so the row is seeded unbound to a key, as
+    // in the probe; the binding itself is A's.)
+    arb.queue("settle", () => {
+      const v = arb.ops("verify")[0]?.body;
+      arb.seed(p, {
+        state: "unknown",
+        binding: String(v?.request_binding),
+        thumb: null,
+        lands: true,
+      });
+      return { status: "ok", data: { answer: "unknown" } };
+    });
+    expect((await a.send(p)).status).toBe(402);
+    expect(a.counters.written).toBe(0);
+    // Isolate B, no memory: verify (unknown), lookup (moves the row and
+    // carries receipt_logged), take, handler, served.
+    const b = await setup({}, undefined, true, { arb });
+    const before = arb.calls.length;
+    const r = await b.send(p);
+    expect(r.status).toBe(200);
+    expect(arb.calls.slice(before).map((c) => c.op)).toEqual([
+      "verify",
+      "lookup",
+      "retry-slot",
+      "served",
+      "retry-slot",
+    ]);
+    expect(b.counters.written).toBe(1);
+    expect(b.stored).toHaveLength(1);
+    const st = b.stored[0]?.rec.statement as Uint8Array;
+    expect(verifyPaidStatement(st, SPEC187_TRUSTED).ok).toBe(true);
+    // One receipt per payment: a later retry anywhere writes none.
+    const c = await setup({}, undefined, true, { arb });
+    await c.send(p);
+    expect(c.counters.written).toBe(0);
+    expect(a.counters.written + b.counters.written).toBe(1);
+  });
+
+  it("M1 on #26: the same isolate's own memory of a timed-out settle also writes the receipt when the retry resolves it", async () => {
+    const arb = new FakeArbiter();
+    const a = await setup({}, undefined, true, { arb });
+    const p = pay();
+    arb.queue("settle", () => {
+      const v = arb.ops("verify")[0]?.body;
+      arb.seed(p, {
+        state: "unknown",
+        binding: String(v?.request_binding),
+        thumb: (v?.agent_thumbprint as string | null) ?? null,
+        lands: true,
+      });
+      return { status: "error" };
+    });
+    expect((await a.send(p)).status).toBe(402);
+    const r = await a.send(p);
+    expect(r.status).toBe(200);
+    expect(a.counters.written).toBe(1);
+  });
+
+  it("Opus L1 / Fable L1 on #26: a receipt key equal to the site key writes nothing, and serving is unchanged", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const s = await setup({}, undefined, true, {
+      siteSecret: SPEC187_KEY.secret,
+    });
+    const r = await s.send(pay());
+    expect(r.status).toBe(200);
+    expect(s.counters.written).toBe(0);
+    expect(s.stored).toHaveLength(0);
+    expect(err.mock.calls.some((c) => String(c[0]).includes("III.10"))).toBe(
+      true,
+    );
+    err.mockRestore();
+  });
+
+  it("Fable L4 on #26: a 204 is released as a 204 and its receipt names 204", async () => {
+    const s = await setup({}, () => new Response(null, { status: 204 }));
+    const r = await s.send(pay());
+    expect(r.status).toBe(204);
+    expect(s.stored).toHaveLength(1);
+    const v = verifyPaidStatement(
+      s.stored[0]?.rec.statement as Uint8Array,
+      s.trusted,
+    );
+    expect(v.ok).toBe(true);
+    if (v.ok) expect(v.payload.response.status).toBe(204);
+  });
+
+  it("Fable L3 on #26: the writer starts at the settle answer, so a withheld 2xx (served lost) still has its receipt", async () => {
+    const s = await setup();
+    s.arb.queue("served", {
+      status: "ok",
+      data: { answer: "already-served" },
+    });
+    const r = await s.send(pay());
+    expect(r.status).toBe(402);
+    expect(s.counters.written).toBe(1);
   });
 });

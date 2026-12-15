@@ -1,6 +1,6 @@
 // Spec 187 F6 (Pages): paid receipts signed with FARESEAL_RECEIPT_KEY, a key
-// of its own; never with the site key (constitution III.10). TEST-ONLY keys,
-// generated per run; the fake arbiter; no network.
+// of its own; never with the site key (constitution III.10). The spec's
+// pinned TEST-ONLY receipt key; the fake arbiter; no network.
 import {
   FARESEAL_CTY,
   generateSecretKey,
@@ -17,6 +17,10 @@ import {
   payment,
   signAuth,
 } from "../../adapter-x402/test/fixtures/payment.js";
+import {
+  SPEC187_KEY,
+  SPEC187_TRUSTED,
+} from "../../core/test/fixtures/spec187-key.js";
 import { verifyPaidStatement } from "../../core/test/vendor/spec187-verify.mjs";
 import { FakeArbiter } from "../../hono/test/fixtures/arbiter.js";
 import { createPagesMiddleware } from "../src/index.js";
@@ -34,7 +38,13 @@ const pay = () => {
   return payment(auth, signAuth(auth));
 };
 
-async function run(receiptSeed: Uint8Array, siteSeed: Uint8Array) {
+/** Seeds as bytes (written base64url) or as the exact env text. */
+async function run(
+  receiptSeed: Uint8Array | string,
+  siteSeed: Uint8Array | string,
+) {
+  const text = (x: Uint8Array | string) =>
+    typeof x === "string" ? x : toBase64Url(x);
   const arb = new FakeArbiter();
   const stored: PaidReceiptStoreRecord[] = [];
   const counters = newPaidReceiptCounters();
@@ -65,8 +75,8 @@ async function run(receiptSeed: Uint8Array, siteSeed: Uint8Array) {
     }),
     env: {
       FARESEAL_SETTLE_TOKEN: arb.token,
-      FARESEAL_RECEIPT_KEY: toBase64Url(receiptSeed),
-      FARESEAL_SITE_KEY: toBase64Url(siteSeed),
+      FARESEAL_RECEIPT_KEY: text(receiptSeed),
+      FARESEAL_SITE_KEY: text(siteSeed),
     },
     next: async () => new Response("paid content"),
     waitUntil: (p) => waits.push(p),
@@ -77,7 +87,8 @@ async function run(receiptSeed: Uint8Array, siteSeed: Uint8Array) {
 
 describe("spec 187 F6 Pages paid receipts", () => {
   it("signs with FARESEAL_RECEIPT_KEY and verifies against that key only", async () => {
-    const receipt = generateSecretKey();
+    // The spec's pinned TEST-ONLY key (Opus L2 on #26).
+    const receipt = SPEC187_KEY.secret;
     const site = generateSecretKey();
     const { r, stored } = await run(receipt, site);
     expect(r.status).toBe(200);
@@ -93,10 +104,23 @@ describe("spec 187 F6 Pages paid receipts", () => {
     ];
     const st = stored[0]?.statement as Uint8Array;
     expect(verifyPaidStatement(st, await pinned(receipt)).ok).toBe(true);
+    expect(verifyPaidStatement(st, SPEC187_TRUSTED).ok).toBe(true);
     expect(verifyPaidStatement(st, await pinned(site))).toEqual({
       ok: false,
       code: "signature",
     });
+  });
+
+  it("Fable L1 on #26: one seed written two ways (base64url vs padded standard base64) is still the site key", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const seed = new Uint8Array(32).fill(0xfb); // +/ in standard base64
+    const std = Buffer.from(seed).toString("base64");
+    expect(std).not.toBe(toBase64Url(seed));
+    const { r, stored, counters } = await run(toBase64Url(seed), std);
+    expect(r.status).toBe(200);
+    expect(stored).toHaveLength(0);
+    expect(counters.written).toBe(0);
+    err.mockRestore();
   });
 
   it("a receipt key equal to the site key writes nothing, and serving is unchanged", async () => {
@@ -107,5 +131,67 @@ describe("spec 187 F6 Pages paid receipts", () => {
     expect(stored).toHaveLength(0);
     expect(counters.written).toBe(0);
     err.mockRestore();
+  });
+
+  it("M1 on #26 (the Opus probe P4): a settle that timed out and landed later gets its paid receipt in the isolate that resolves it", async () => {
+    const arb = new FakeArbiter();
+    /** One Pages isolate over the shared fake arbiter. */
+    const isolate = () => {
+      const stored: PaidReceiptStoreRecord[] = [];
+      const counters = newPaidReceiptCounters();
+      const mw = createPagesMiddleware({
+        config: toml(),
+        arbiter: {
+          url: "https://data.example/v1/fareseal/arbiter",
+          requestSignal: "fires-on-disconnect",
+        },
+        fetch: (url, init) => arb.fetch(url, init),
+        paidReceipts: {
+          kid: KID,
+          iss: ISS,
+          policy: { id: "fareseal-paid-test", version: 1 },
+          store: (_id, rec) => {
+            stored.push(rec);
+          },
+          counters,
+        },
+      });
+      const send = async (x: string) => {
+        const waits: Promise<unknown>[] = [];
+        const r = await mw({
+          request: new Request("https://site.example/article", {
+            headers: { ...agent(), "x-payment": x },
+          }),
+          env: {
+            FARESEAL_SETTLE_TOKEN: arb.token,
+            FARESEAL_RECEIPT_KEY: toBase64Url(SPEC187_KEY.secret),
+          },
+          next: async () => new Response("paid content"),
+          waitUntil: (p) => waits.push(p),
+        });
+        await Promise.all(waits);
+        return r;
+      };
+      return { stored, counters, send };
+    };
+    const a = isolate();
+    const p = pay();
+    arb.queue("settle", () => {
+      const v = arb.ops("verify")[0]?.body;
+      arb.seed(p, {
+        state: "unknown",
+        binding: String(v?.request_binding),
+        lands: true,
+      });
+      return { status: "ok", data: { answer: "unknown" } };
+    });
+    expect((await a.send(p)).status).toBe(402);
+    const b = isolate();
+    const r = await b.send(p);
+    expect(r.status).toBe(200);
+    expect(b.counters.written).toBe(1);
+    const st = b.stored[0]?.statement as Uint8Array;
+    expect(verifyPaidStatement(st, SPEC187_TRUSTED).ok).toBe(true);
+    expect(a.counters.written).toBe(0);
   });
 });

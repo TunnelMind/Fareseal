@@ -877,16 +877,28 @@ export function createPagesMiddleware(
         console.warn(
           "fareseal: paidReceipts set but FARESEAL_RECEIPT_KEY is empty; no paid receipts",
         );
-      else if (receiptSeed === seed)
-        console.error(
-          "fareseal: FARESEAL_RECEIPT_KEY equals FARESEAL_SITE_KEY; paid receipts need a separate key (III.10); none written",
-        );
       else {
-        const { kid, iss, ...rest } = opts.paidReceipts;
-        paidReceipts = {
-          ...rest,
-          key: { secret: fromBase64Url(receiptSeed), kid, iss },
-        };
+        // III.10 (Fable L1 on #26): compared as decoded bytes, so one seed
+        // written two ways (padding, either base64 alphabet) is still caught.
+        const secret = fromBase64Url(receiptSeed);
+        let site: Uint8Array | null = null;
+        try {
+          site = seed === "" ? null : fromBase64Url(seed);
+        } catch {
+          site = null;
+        }
+        if (
+          site !== null &&
+          site.length === secret.length &&
+          site.every((x, i) => x === secret[i])
+        )
+          console.error(
+            "fareseal: FARESEAL_RECEIPT_KEY equals FARESEAL_SITE_KEY; paid receipts need a separate key (III.10); none written",
+          );
+        else {
+          const { kid, iss, ...rest } = opts.paidReceipts;
+          paidReceipts = { ...rest, key: { secret, kid, iss } };
+        }
       }
     }
     const app = new Hono<{
