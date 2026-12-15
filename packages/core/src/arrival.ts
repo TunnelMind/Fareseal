@@ -25,6 +25,8 @@ export const REQUEST_HEADERS_READ = [
   "payment-signature", // x402 v2 test mode only
   "fareseal-voucher",
   "tollbooth-voucher", // pre-rename alias, read until 3.0.0
+  "fareseal-claim", // spec 187 E3; stripped before the origin on every request
+  "upgrade", // spec 187 7.3: a paid request is never upgraded
 ] as const;
 
 // "counter only": a verified search/preview pass bumps its own counter and
@@ -214,6 +216,22 @@ export function arrivalReading(
     secret("fareseal-voucher", "voucher spend", req.voucher !== undefined),
     // pre-rename alias, still read until 3.0.0
     secret("tollbooth-voucher", "voucher spend", req.voucher !== undefined),
+    // Spec 187 E3: a bearer-like claim token, so presence only. Hashed into
+    // claim_hash for the arbiter on a paid request; never kept, and stripped
+    // before the origin on every request.
+    secret(
+      "fareseal-claim",
+      "paid-request claim binding (hashed, sent to the settle arbiter on a paid request only)",
+      req.claimToken !== undefined,
+    ),
+    {
+      name: "upgrade",
+      value: null,
+      read: "presence only",
+      used_for: "a paid request asking for a protocol upgrade is refused",
+      kept: "no",
+      present: req.upgrade === true,
+    },
     valueRow(
       "client_ip",
       opt(req.clientIp),

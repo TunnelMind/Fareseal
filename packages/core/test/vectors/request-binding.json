@@ -1,0 +1,143 @@
+{
+  "note": "TEST-ONLY. Spec 187 Erratum 1 E3: request_binding = \"sha256:\" || hex(SHA-256(JCS({authority, method, path}))); claim_hash = \"sha256:\" || hex(SHA-256(token)).",
+  "same": [
+    {
+      "name": "base",
+      "routed_url": "https://shop.fareseal.test/data/item?id=7&fmt=json",
+      "method_received": "get",
+      "target_received": "/data/item?id=7&fmt=json",
+      "input": {
+        "authority": "shop.fareseal.test",
+        "method": "GET",
+        "path": "/data/item?id=7&fmt=json"
+      },
+      "request_binding": "sha256:2e71aa767b4515a7611178fd3ad0bf4ca8c83d65426e405065cf16d1cdc79c70"
+    },
+    {
+      "name": "default port dropped",
+      "routed_url": "https://shop.fareseal.test:443/data/item?id=7&fmt=json",
+      "method_received": "get",
+      "target_received": "/data/item?id=7&fmt=json",
+      "input": {
+        "authority": "shop.fareseal.test",
+        "method": "GET",
+        "path": "/data/item?id=7&fmt=json"
+      },
+      "request_binding": "sha256:2e71aa767b4515a7611178fd3ad0bf4ca8c83d65426e405065cf16d1cdc79c70"
+    },
+    {
+      "name": "upper-case host",
+      "routed_url": "https://SHOP.Fareseal.test/data/item?id=7&fmt=json",
+      "method_received": "get",
+      "target_received": "/data/item?id=7&fmt=json",
+      "input": {
+        "authority": "shop.fareseal.test",
+        "method": "GET",
+        "path": "/data/item?id=7&fmt=json"
+      },
+      "request_binding": "sha256:2e71aa767b4515a7611178fd3ad0bf4ca8c83d65426e405065cf16d1cdc79c70"
+    },
+    {
+      "name": "fragment dropped",
+      "routed_url": "https://shop.fareseal.test/data/item?id=7&fmt=json",
+      "method_received": "get",
+      "target_received": "/data/item?id=7&fmt=json#top",
+      "input": {
+        "authority": "shop.fareseal.test",
+        "method": "GET",
+        "path": "/data/item?id=7&fmt=json"
+      },
+      "request_binding": "sha256:2e71aa767b4515a7611178fd3ad0bf4ca8c83d65426e405065cf16d1cdc79c70"
+    }
+  ],
+  "different": [
+    {
+      "name": "query order",
+      "routed_url": "https://shop.fareseal.test/data/item?id=7&fmt=json",
+      "method_received": "get",
+      "target_received": "/data/item?fmt=json&id=7",
+      "input": {
+        "authority": "shop.fareseal.test",
+        "method": "GET",
+        "path": "/data/item?fmt=json&id=7"
+      },
+      "request_binding": "sha256:200f11648b8eef07a4e2a986ed6f6570245724cdfcef6adeee711a41d1b1431a"
+    },
+    {
+      "name": "trailing slash",
+      "routed_url": "https://shop.fareseal.test/data/item?id=7&fmt=json",
+      "method_received": "get",
+      "target_received": "/data/item/?id=7&fmt=json",
+      "input": {
+        "authority": "shop.fareseal.test",
+        "method": "GET",
+        "path": "/data/item/?id=7&fmt=json"
+      },
+      "request_binding": "sha256:9eb085ff2134d5a1cecf23948b3fa96c2c8d7f7c3f54106397caab0e5a0c2775"
+    },
+    {
+      "name": "percent-encoding case",
+      "routed_url": "https://shop.fareseal.test/data/item?id=7&fmt=json",
+      "method_received": "get",
+      "target_received": "/data/it%6Dem?id=7&fmt=json",
+      "input": {
+        "authority": "shop.fareseal.test",
+        "method": "GET",
+        "path": "/data/it%6Dem?id=7&fmt=json"
+      },
+      "request_binding": "sha256:2d2080f6961ba78283f4dda35a3239fef3112151652af37c0937ddf97b04ccf8"
+    },
+    {
+      "name": "percent-encoding case 2",
+      "routed_url": "https://shop.fareseal.test/data/item?id=7&fmt=json",
+      "method_received": "get",
+      "target_received": "/data/it%6dem?id=7&fmt=json",
+      "input": {
+        "authority": "shop.fareseal.test",
+        "method": "GET",
+        "path": "/data/it%6dem?id=7&fmt=json"
+      },
+      "request_binding": "sha256:4ca4abd88cd9b10d647ba380bfc626a36ba5092347c2ee1112d52a724d11c857"
+    },
+    {
+      "name": "host alias",
+      "routed_url": "https://www.shop.fareseal.test/data/item?id=7&fmt=json",
+      "method_received": "get",
+      "target_received": "/data/item?id=7&fmt=json",
+      "input": {
+        "authority": "www.shop.fareseal.test",
+        "method": "GET",
+        "path": "/data/item?id=7&fmt=json"
+      },
+      "request_binding": "sha256:5f415ad77e0287e69c4c6221daf24ffdb480c99f825ab5dad5170b4d4ecc0af5"
+    },
+    {
+      "name": "non-default port",
+      "routed_url": "https://shop.fareseal.test:8443/data/item?id=7&fmt=json",
+      "method_received": "get",
+      "target_received": "/data/item?id=7&fmt=json",
+      "input": {
+        "authority": "shop.fareseal.test:8443",
+        "method": "GET",
+        "path": "/data/item?id=7&fmt=json"
+      },
+      "request_binding": "sha256:25cff69b9f268b8de0b5660ae6f45a99dd4aef70cc7e226d57a0414ae1e7307f"
+    },
+    {
+      "name": "method",
+      "routed_url": "https://shop.fareseal.test/data/item?id=7&fmt=json",
+      "method_received": "post",
+      "target_received": "/data/item?id=7&fmt=json",
+      "input": {
+        "authority": "shop.fareseal.test",
+        "method": "POST",
+        "path": "/data/item?id=7&fmt=json"
+      },
+      "request_binding": "sha256:46a6038a6f1e9d32f59170e0362e100f0aba5551aed6ea3f58c31c5f20e3b97f"
+    }
+  ],
+  "claim": {
+    "token": "69hfZ9NKjfBy4Q83VNHAtzOR1hLkhABvUWVXrICDL7k",
+    "claim_hash": "sha256:c6fc2f9fd0b9ff7b748f22c535c165b21a996d0aef09365cef72220ff3f2749c"
+  }
+}

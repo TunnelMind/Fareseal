@@ -34,6 +34,52 @@ import {
   verifiedPass,
 } from "@tunnelmindai/fareseal-core";
 import type { Context, MiddlewareHandler } from "hono";
+import type { ArbiterClient } from "./arbiter.js";
+import {
+  type LocalVerify,
+  PaidFlow,
+  type Phase,
+  type Plan,
+} from "./paid-flow.js";
+
+export type {
+  ArbiterClient,
+  ArbiterClientOptions,
+  ArbiterFetch,
+  ArbiterOp,
+  ArbiterReply,
+} from "./arbiter.js";
+export {
+  ARBITER_CALL_TIMEOUT_MS,
+  ARBITER_SETTLE_TIMEOUT_MS,
+  makeArbiterClient,
+} from "./arbiter.js";
+export type { LocalVerify, PaidFlowCounters } from "./paid-flow.js";
+export {
+  HANDLER_BUDGET_MS_DEFAULT,
+  ISOLATE_HOLD_CAP,
+  MISMATCH_LIMIT,
+  RESPONSE_CAP_DEFAULT,
+  RESPONSE_CAP_MAX,
+  UNCHARGED_PER_PAYER,
+  UNCHARGED_PER_PAYMENT,
+} from "./paid-flow.js";
+
+/**
+ * Spec 187 settle after serve (F1-F5). Present = on (opt-in by URL, 7.3
+ * "Other operators"); absent = today's settle-then-serve through
+ * `x402.verifyProof`. Used only with `[toll.x402] enabled` in toll mode.
+ */
+export interface ArbiterOptions {
+  /** The F0 arbiter (makeArbiterClient with its URL, token and fetch). */
+  client: ArbiterClient;
+  /** Local payment check: @tunnelmindai/fareseal-adapter-x402's verifyProof. */
+  verifyLocal: LocalVerify;
+  /** Handler time cap, ms (default 10 000, 1 000-60 000). */
+  handlerBudgetMs?: number;
+  /** Per-response hold cap, bytes (default 8 MiB, at most 32 MiB). */
+  maxResponseBytes?: number;
+}
 
 /**
  * The x402 adapter is injected, never imported: operators who only use
@@ -135,6 +181,12 @@ export interface FaresealOptions {
   siteKeys?: SiteKeyPair;
   /** The x402 payment adapter (pass @tunnelmindai/fareseal-adapter-x402's exports). */
   x402?: X402Adapter;
+  /**
+   * Spec 187 settle after serve: settle with the F0 arbiter AFTER the
+   * handler's 2xx, for GET (other methods settle before the handler, through
+   * the same arbiter). Absent: today's settle-then-serve.
+   */
+  arbiter?: ArbiterOptions;
   /** The maze handler; serves the prefix and receives consequence redirects. */
   maze?: MazeHandler;
   /** The Stripe adapter; mounts the webhook and redemption routes. */
@@ -510,6 +562,11 @@ function requestFromContext(
     // header wins when both are present.
     ...(voucherHeader !== undefined ? { voucher: voucherHeader } : {}),
     ...(clientIp !== undefined ? { clientIp } : {}),
+    // Spec 187 E3: the value is used only on the payment step (Fable N1).
+    ...(header("fareseal-claim") !== undefined
+      ? { claimToken: header("fareseal-claim") as string }
+      : {}),
+    ...(header("upgrade") !== undefined ? { upgrade: true } : {}),
   };
 }
 
@@ -668,6 +725,47 @@ const PAYMENT_ERRORS: Record<string, string> = {
   "wrong-asset": "wrong asset",
   "unsupported-transfer-method":
     "unsupported assetTransferMethod (eip3009 only)",
+  // Spec 187 settle after serve (arbiter mode). Each says what the agent
+  // should do; the operator docs list them (F9).
+  "amount-not-price": "the payment's value must equal the price exactly",
+  "already-served":
+    "this payment was already served once; it is never served again",
+  "payment-in-flight":
+    "this payment is being settled by another request; retry the same payment later, do not sign a new one",
+  "payment-in-use":
+    "this payment is in use by another request; retry the same payment later, do not sign a new one",
+  "nonce-used":
+    "this authorization can never be settled (its nonce was cancelled or used for another transfer); a new payment is safe to sign",
+  "retry-error":
+    "the payment may have settled but the response could not be released now; retry the same payment, do not sign a new one",
+  "retry-limit":
+    "this settled payment reached its retry limit; contact the operator with the payment's transaction",
+  "retry-not-served":
+    "the payment settled, but a request other than GET is not run again from a settled payment; contact the operator with the payment's transaction",
+  "response-too-large":
+    "the response exceeded the size or time limit for a paid response and was not released; a payment not yet settled was not charged",
+  "handler-error":
+    "the site answered with an error; the payment was not charged by this request; the same payment may be retried",
+  "uncharged-pass-limit":
+    "too many uncharged answers for this payment; it was not charged and will never be settled by this request; a new payment is safe to sign",
+  "valid-before-too-close":
+    "the authorization expires too soon to serve and settle; it was not charged; a new payment is safe to sign",
+  "operator-fault": OPERATOR_FAULT,
+  "head-not-paid": "HEAD is never paid; send the same payment with GET",
+  "upgrade-not-paid":
+    "a protocol upgrade cannot be paid for; send the same payment without Upgrade",
+  "malformed-claim":
+    "malformed Fareseal-Claim header (43 base64url characters)",
+};
+
+// Arbiter mode only (spec 187 7.3, round 6): before F0 verify has read the
+// row, these must never carry an offer, since a row may hold this payment.
+// Today's settle-then-serve keeps them as they were.
+const ARBITER_PAYMENT_ERRORS: Record<string, string> = {
+  "settle-throttled":
+    "settlement is busy; retry the same payment later, do not sign a new one",
+  "payer-cooldown":
+    "payer cooling down after repeated failures; retry the same payment later, do not sign a new one",
 };
 
 // Rejections where the payer may already have paid (README table rows 2 and
@@ -676,7 +774,52 @@ const MAYBE_PAID = new Set(["no-transaction-id", "settle-unconfirmed"]);
 // Refusals answered error-only even though nothing was paid: an offer beside
 // them would invite the payer to pick a header and sign again, when the fix
 // is to resend one of the payments it already has (Fable F4).
-const ERROR_ONLY = new Set([...MAYBE_PAID, "two-payment-headers"]);
+// Spec 187 (arbiter mode): no offer while the payment may have moved money or
+// a row may hold it, and no offer for Fareseal's own refusals (round 6 list).
+const ERROR_ONLY = new Set([
+  ...MAYBE_PAID,
+  "two-payment-headers",
+  "already-served",
+  "payment-in-flight",
+  "payment-in-use",
+  "nonce-used",
+  "retry-error",
+  "retry-limit",
+  "retry-not-served",
+  "response-too-large",
+  "handler-error",
+  "uncharged-pass-limit",
+  "operator-fault",
+  "head-not-paid",
+  "upgrade-not-paid",
+]);
+const ARBITER_ERROR_ONLY = new Set(["settle-throttled", "payer-cooldown"]);
+
+/** Rule B (spec 187 section 8): this request carries an x402 payment header, either spelling, whatever paymentVia says. */
+const paymentHeaderSent = (c: Context): boolean =>
+  c.req.header("x-payment") !== undefined ||
+  c.req.header("payment-signature") !== undefined;
+
+const CLAIM_HEADER = "fareseal-claim";
+
+/** A copy of the request without the named headers (the origin never sees them). */
+function withoutHeaders(raw: Request, names: string[]): Request {
+  if (!names.some((n) => raw.headers.has(n))) return raw;
+  const headers = new Headers(raw.headers);
+  for (const n of names) headers.delete(n);
+  return new Request(raw, { headers });
+}
+
+/** Rule B's per-request state, shared by the handler and the fail-closed wrapper. */
+interface RuleB {
+  phase: { v: Phase };
+  /** Passed (or will pass) before step 6, or a site/mode Rule B does not cover. */
+  passedEarly: boolean;
+  /** The settle-after-serve plan in progress, if any. */
+  plan?: Plan;
+  /** The origin's status and headers of a held 2xx (to release on a late throw). */
+  held?: { status: number; headers: Headers };
+}
 
 /**
  * The longest payment header worth decoding: the adapter's
@@ -697,8 +840,10 @@ function x402VersionOf(header: string): unknown {
   }
 }
 
-export function paymentError(reason?: string): string {
+export function paymentError(reason?: string, arbiterMode = false): string {
   if (reason === undefined) return "payment rejected";
+  if (arbiterMode && Object.hasOwn(ARBITER_PAYMENT_ERRORS, reason))
+    return ARBITER_PAYMENT_ERRORS[reason] as string;
   // Core's FR-006 predicate: the same set that keeps these out of the maze.
   if (isOperatorFault(reason)) return OPERATOR_FAULT;
   if (Object.hasOwn(PAYMENT_ERRORS, reason))
@@ -762,6 +907,47 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
     if (v2Sent) return "v2";
     return undefined;
   };
+  // Spec 187 settle after serve: on only with an arbiter, toll mode and x402.
+  const flow =
+    options.arbiter && options.x402 && cfg.toll.x402.enabled
+      ? new PaidFlow({
+          client: options.arbiter.client,
+          verifyLocal: options.arbiter.verifyLocal,
+          ...(options.arbiter.handlerBudgetMs !== undefined
+            ? { handlerBudgetMs: options.arbiter.handlerBudgetMs }
+            : {}),
+          ...(options.arbiter.maxResponseBytes !== undefined
+            ? { maxResponseBytes: options.arbiter.maxResponseBytes }
+            : {}),
+        })
+      : undefined;
+  if (options.arbiter && !flow)
+    console.warn(
+      "fareseal: an arbiter is configured but x402 is not enabled; settle after serve does nothing",
+    );
+  const errorOnly = (reason: string) =>
+    ERROR_ONLY.has(reason) ||
+    (flow !== undefined && ARBITER_ERROR_ONLY.has(reason));
+  /** The error-only 402 as a fresh Response: no header of the origin's, no offer. */
+  const errorOnlyResponse = (reason: string): Response =>
+    new Response(
+      JSON.stringify({
+        x402Version: 1,
+        error: paymentError(reason, flow !== undefined),
+      }),
+      {
+        status: 402,
+        headers: {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+        },
+      },
+    );
+  /** Withhold whatever the origin set: c.res is dropped before the 402 (F5). */
+  const withhold = (c: Context, reason: string): void => {
+    c.res = undefined;
+    c.res = errorOnlyResponse(reason);
+  };
   const stats: Stats = {
     agents: new Map(),
     humansPassed: 0,
@@ -793,6 +979,61 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
     return `${url.origin}${url.pathname}${url.search}`;
   };
 
+  /** Runtime keep-alive from the binding (c.env.WAIT_UNTIL), if any. */
+  const waitUntilOf = (
+    c: Context,
+  ): ((p: Promise<unknown>) => void) | undefined => {
+    const w = (
+      c.env as
+        | { WAIT_UNTIL?: ((p: Promise<unknown>) => void) | null }
+        | undefined
+    )?.WAIT_UNTIL;
+    return typeof w === "function" ? w : undefined;
+  };
+
+  /**
+   * Release a held, settled 2xx (F1): a fresh Response from the held bytes
+   * and the origin's own status and headers, with the payment response in the
+   * header the payer's version reads. Never throws past the release.
+   */
+  const releaseHeld = (
+    c: Context,
+    held: { status: number; headers: Headers },
+    body: Uint8Array<ArrayBuffer>,
+    transaction: string,
+    payer: string,
+    via: "v1" | "v2" | "both" | undefined,
+  ): void => {
+    const headers = new Headers(held.headers);
+    try {
+      if (via === "v2" && v2)
+        headers.set(
+          "payment-response",
+          v2.paymentResponseHeader(cfg, { transaction, payer }),
+        );
+      else
+        headers.set(
+          "x-payment-response",
+          btoa(
+            JSON.stringify({
+              success: true,
+              transaction,
+              network: cfg.toll.x402.network,
+              payer,
+            }),
+          ),
+        );
+    } catch (err) {
+      if (flow) flow.counters.afterSettleFaults += 1;
+      console.error(
+        "fareseal: payment-response header failed after settle:",
+        err,
+      );
+    }
+    c.res = undefined;
+    c.res = new Response(body, { status: held.status, headers });
+  };
+
   const offerResponse = (
     c: Context,
     body: OfferBody,
@@ -811,10 +1052,21 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
     // Why the presented payment failed; undefined when none was presented.
     const rejectedReason =
       presented && rejected?.ok === false ? rejected.reason : undefined;
-    if (rejectedReason !== undefined && ERROR_ONLY.has(rejectedReason)) {
+    // E3: a malformed claim token on a request that reached the payment step.
+    if (rejectedReason === "malformed-claim") {
       c.header("cache-control", "no-store");
       return c.json(
         { x402Version: 1, error: paymentError(rejectedReason) },
+        400,
+      );
+    }
+    if (rejectedReason !== undefined && errorOnly(rejectedReason)) {
+      c.header("cache-control", "no-store");
+      return c.json(
+        {
+          x402Version: 1,
+          error: paymentError(rejectedReason, flow !== undefined),
+        },
         402,
       );
     }
@@ -830,7 +1082,7 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
           // the text stays the x402 v1 default.
           error:
             rejectedReason !== undefined
-              ? paymentError(rejectedReason)
+              ? paymentError(rejectedReason, flow !== undefined)
               : "X-PAYMENT header is required",
           accepts: [requirement],
         };
@@ -875,7 +1127,12 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
     return c.json({ ...body, ...x402Body }, 402);
   };
 
-  const handler = async (c: Context, next: () => Promise<void>) => {
+  const handler = async (c: Context, next: () => Promise<void>, rb: RuleB) => {
+    // Rule B covers only toll mode on a site with x402: observe mode and
+    // sites without x402 pass as before, payment header or not (F2).
+    if (cfg.mode !== "toll" || !x402 || !cfg.toll.x402.enabled)
+      rb.passedEarly = true;
+    const originalSignal = c.req.raw.signal;
     const routePath = c.req.path.startsWith(LEGACY_PREFIX)
       ? `/_fareseal/${c.req.path.slice(LEGACY_PREFIX.length)}`
       : c.req.path;
@@ -1005,7 +1262,10 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
             ...(siteKeys ? { siteKeys } : {}),
             ...(x402
               ? {
-                  verifyPayment: async (p: string) => {
+                  verifyPayment: async (
+                    p: string,
+                    vctx?: { identity: Identity },
+                  ) => {
                     let xPayment = p;
                     if (via === "both") {
                       payment = {
@@ -1039,10 +1299,52 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
                       }
                       xPayment = converted.xPayment;
                     }
-                    payment = await x402.verifyProof(xPayment, cfg, {
-                      ...(nowS !== undefined ? { nowS } : {}),
-                      resource: resourceOf(c),
-                    });
+                    if (flow && vctx) {
+                      const r = await flow.check(
+                        {
+                          xPayment,
+                          method: c.req.method,
+                          url: c.req.url,
+                          identity: vctx.identity,
+                          claimToken: req.claimToken,
+                          clientIp: req.clientIp,
+                          upgrade: req.upgrade === true,
+                          ...(nowS !== undefined ? { nowS } : {}),
+                          waitUntil: waitUntilOf(c),
+                        },
+                        cfg,
+                        rb.phase,
+                      );
+                      if (r.kind === "refuse") {
+                        payment = { ok: false, payer: null, reason: r.reason };
+                        return payment;
+                      }
+                      rb.plan = r.plan;
+                      if (r.kind === "serve")
+                        return {
+                          ok: true,
+                          payer: r.plan.payer,
+                          deferred: true,
+                        };
+                      payment = {
+                        ok: true,
+                        payer: r.plan.payer,
+                        transaction: r.transaction,
+                      };
+                      return payment;
+                    }
+                    try {
+                      payment = await x402.verifyProof(xPayment, cfg, {
+                        ...(nowS !== undefined ? { nowS } : {}),
+                        resource: resourceOf(c),
+                      });
+                    } catch (err) {
+                      // Rule B: a settling verifier may have sent its settle,
+                      // so its throw is in doubt (error-only); a verify-only
+                      // one moved nothing, so the throw gets the offer.
+                      if (x402.settles) rb.phase.v = "doubt";
+                      throw err;
+                    }
                     // Test mode: name the header the payer actually sent
                     // (Opus O3). Off, `malformed` keeps its v1 meaning.
                     if (v2 && payment.reason === "malformed") {
@@ -1069,133 +1371,215 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
       ...(nowS !== undefined ? { nowS } : {}),
     });
     record(stats, req, decision, cfg.limits.agent_ledger_max);
+    if (decision.action === "pass" && decision.reason !== "paid")
+      rb.passedEarly = true;
 
     // Receipt emission (AC-6.3): sign-and-enqueue in the background, gated
     // on report=true - the request never waits and never fails on this.
-    if (reporter && siteKeys && cfg.report) {
-      const nowSec = nowS ?? Math.floor(Date.now() / 1000);
-      const agentKey =
-        decision.identity?.kind === "agent" ? decision.identity.agentKey : null;
-      // usableState, not get: an entry only held repeats have written has
-      // no offer window, and must not date the receipt (R005).
-      const state =
-        agentKey === null ? undefined : ledger.usableState(agentKey);
-      const window = state
-        ? {
-            count: Math.max(state.offersInWindow, 1),
-            windowStartS: Math.floor(state.windowStart / 1000),
-            windowEndS: nowSec,
-          }
-        : { count: 1, windowStartS: nowSec, windowEndS: nowSec };
-      const facts = receiptFactsFor(
-        decision,
-        { userAgent: req.userAgent, path: req.path.slice(0, PATH_MAX) },
-        window,
-      );
-      // A runtime that kills background work after the response (Workers)
-      // hands us WAIT_UNTIL on c.env: the chain then flushes inside it. null
-      // means "Workers, but no waitUntil" - the receipt cannot survive, so it
-      // is counted as dropped. Absent (node/bun) keeps the fire-and-forget
-      // path and the reporter's own flush loop.
-      const waitUntil = (
-        c.env as
-          | { WAIT_UNTIL?: ((p: Promise<unknown>) => void) | null }
-          | undefined
-      )?.WAIT_UNTIL;
-      const emit = (f: ReceiptFacts) => {
-        if (waitUntil === null) return reporter.noteDropped();
-        const work = buildReceipt(f, siteKeys)
-          .then((receipt) => reporter.enqueue(receipt))
-          .catch(() => reporter.noteDropped());
-        if (typeof waitUntil === "function") {
-          try {
-            waitUntil(work.then(() => reporter.flush()));
-          } catch {
-            reporter.noteDropped();
-          }
-        } else void work;
-      };
-      // SPOOF is unauthenticated: anyone can claim any key. The commons must
-      // never attribute a SPOOF receipt to the claimed key; it is evidence of
-      // an attack naming that key, not of that key's conduct. So spoofs are
-      // aggregated per claimed key per SPOOF_WINDOW_S into ONE receipt with a
-      // count - 1,000 junk signatures naming a key are one receipt, not a
-      // thousand rows framing it. The bucket keeps the first request's facts.
-      // ponytail: buckets emit lazily on the next SPOOF request (any key), so
-      // a bucket with no later spoof traffic stays pending until the process
-      // restarts; upgrade path = a timer, or a flush at shutdown.
-      if (facts?.type === "SPOOF") {
-        for (const [k, b] of spoofBuckets) {
-          if (nowSec - b.windowStartS < SPOOF_WINDOW_S) break;
-          spoofBuckets.delete(k);
-          emit(b);
-        }
-        const claimed =
-          typeof facts.claimedKey === "string"
-            ? facts.claimedKey.slice(0, SPOOF_FIELD_MAX)
+    // A deferred paid pass emits its PASS_PAID only after a settle (F1).
+    const emitConduct = (decision: Decision) => {
+      if (reporter && siteKeys && cfg.report) {
+        const nowSec = nowS ?? Math.floor(Date.now() / 1000);
+        const agentKey =
+          decision.identity?.kind === "agent"
+            ? decision.identity.agentKey
             : null;
-        let bucket = spoofBuckets.get(claimed);
-        if (bucket && nowSec - bucket.windowStartS >= SPOOF_WINDOW_S) {
-          spoofBuckets.delete(claimed);
-          emit(bucket);
-          bucket = undefined;
-        }
-        if (bucket) {
-          bucket.count += 1;
-          bucket.windowEndS = Math.max(bucket.windowEndS, nowSec);
-        } else {
-          // Full: emit the oldest bucket early rather than lose its count.
-          if (spoofBuckets.size >= SPOOF_BUCKETS_MAX) {
-            const [k, b] = spoofBuckets.entries().next().value as [
-              string | null,
-              ReceiptFacts,
-            ];
+        // usableState, not get: an entry only held repeats have written has
+        // no offer window, and must not date the receipt (R005).
+        const state =
+          agentKey === null ? undefined : ledger.usableState(agentKey);
+        const window = state
+          ? {
+              count: Math.max(state.offersInWindow, 1),
+              windowStartS: Math.floor(state.windowStart / 1000),
+              windowEndS: nowSec,
+            }
+          : { count: 1, windowStartS: nowSec, windowEndS: nowSec };
+        const facts = receiptFactsFor(
+          decision,
+          { userAgent: req.userAgent, path: req.path.slice(0, PATH_MAX) },
+          window,
+        );
+        // A runtime that kills background work after the response (Workers)
+        // hands us WAIT_UNTIL on c.env: the chain then flushes inside it. null
+        // means "Workers, but no waitUntil" - the receipt cannot survive, so it
+        // is counted as dropped. Absent (node/bun) keeps the fire-and-forget
+        // path and the reporter's own flush loop.
+        const waitUntil = (
+          c.env as
+            | { WAIT_UNTIL?: ((p: Promise<unknown>) => void) | null }
+            | undefined
+        )?.WAIT_UNTIL;
+        const emit = (f: ReceiptFacts) => {
+          if (waitUntil === null) return reporter.noteDropped();
+          const work = buildReceipt(f, siteKeys)
+            .then((receipt) => reporter.enqueue(receipt))
+            .catch(() => reporter.noteDropped());
+          if (typeof waitUntil === "function") {
+            try {
+              waitUntil(work.then(() => reporter.flush()));
+            } catch {
+              reporter.noteDropped();
+            }
+          } else void work;
+        };
+        // SPOOF is unauthenticated: anyone can claim any key. The commons must
+        // never attribute a SPOOF receipt to the claimed key; it is evidence of
+        // an attack naming that key, not of that key's conduct. So spoofs are
+        // aggregated per claimed key per SPOOF_WINDOW_S into ONE receipt with a
+        // count - 1,000 junk signatures naming a key are one receipt, not a
+        // thousand rows framing it. The bucket keeps the first request's facts.
+        // ponytail: buckets emit lazily on the next SPOOF request (any key), so
+        // a bucket with no later spoof traffic stays pending until the process
+        // restarts; upgrade path = a timer, or a flush at shutdown.
+        if (facts?.type === "SPOOF") {
+          for (const [k, b] of spoofBuckets) {
+            if (nowSec - b.windowStartS < SPOOF_WINDOW_S) break;
             spoofBuckets.delete(k);
             emit(b);
           }
-          spoofBuckets.set(claimed, {
-            ...facts,
-            claimedKey: claimed,
-            ua: facts.ua.replace(/\p{Cc}/gu, "").slice(0, SPOOF_FIELD_MAX),
-            count: 1,
-            windowStartS: nowSec,
-            windowEndS: nowSec,
-          });
-        }
-      } else if (facts) emit(facts);
-    }
+          const claimed =
+            typeof facts.claimedKey === "string"
+              ? facts.claimedKey.slice(0, SPOOF_FIELD_MAX)
+              : null;
+          let bucket = spoofBuckets.get(claimed);
+          if (bucket && nowSec - bucket.windowStartS >= SPOOF_WINDOW_S) {
+            spoofBuckets.delete(claimed);
+            emit(bucket);
+            bucket = undefined;
+          }
+          if (bucket) {
+            bucket.count += 1;
+            bucket.windowEndS = Math.max(bucket.windowEndS, nowSec);
+          } else {
+            // Full: emit the oldest bucket early rather than lose its count.
+            if (spoofBuckets.size >= SPOOF_BUCKETS_MAX) {
+              const [k, b] = spoofBuckets.entries().next().value as [
+                string | null,
+                ReceiptFacts,
+              ];
+              spoofBuckets.delete(k);
+              emit(b);
+            }
+            spoofBuckets.set(claimed, {
+              ...facts,
+              claimedKey: claimed,
+              ua: facts.ua.replace(/\p{Cc}/gu, "").slice(0, SPOOF_FIELD_MAX),
+              count: 1,
+              windowStartS: nowSec,
+              windowEndS: nowSec,
+            });
+          }
+        } else if (facts) emit(facts);
+      }
+    };
+    if (!(decision.action === "pass" && decision.deferred))
+      emitConduct(decision);
 
     if (cfg.mode === "observe") return next();
+    if (decision.action === "pass" && decision.deferred) {
+      // A deferred pass exists only with a plan; anything else is Fareseal's
+      // own fault, and Rule B answers it (never the origin unpaid).
+      if (!flow || !rb.plan) throw new Error("deferred pass without a plan");
+      // Spec 187 F1/F3/F4: run the handler, hold its 2xx, settle, mark
+      // `served`, and only then release (Rule A).
+      const plan = rb.plan;
+      // 7.3 206: Range and If-Range are stripped so the origin answers a full
+      // 200, charged once.
+      c.req.raw = withoutHeaders(c.req.raw, ["range", "if-range"]);
+      const deadlineMs = Date.now() + flow.budgetMs;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const ran = await Promise.race([
+        next().then(() => "done" as const),
+        new Promise<"late">((r) => {
+          timer = setTimeout(() => r("late"), flow.budgetMs);
+        }),
+      ]).finally(() => clearTimeout(timer));
+      if (ran === "late") {
+        // F3: a handler slower than its budget gets response-too-large.
+        await flow.abandon(plan);
+        withhold(c, "response-too-large");
+        return;
+      }
+      const origin = c.res;
+      rb.held = { status: origin.status, headers: new Headers(origin.headers) };
+      const f = await flow.finish(
+        plan,
+        {
+          status: origin.status,
+          error: c.error !== undefined,
+          headers: origin.headers,
+          body: origin.body,
+        },
+        {
+          connected: () => originalSignal?.aborted !== true,
+          waitUntil: waitUntilOf(c),
+          deadlineMs,
+        },
+        rb.phase,
+      );
+      if (f.kind === "pass") return; // the origin's non-2xx, uncharged
+      if (f.kind === "refuse") {
+        withhold(c, f.reason);
+        return;
+      }
+      releaseHeld(c, rb.held, f.body, f.transaction, f.payer, via);
+      // The point of no return (F1): nothing below may withhold the body.
+      try {
+        const identity = decision.identity;
+        if (identity?.kind === "agent")
+          ledger.recordPaid(
+            identity.agentKey,
+            (nowS ?? Math.floor(Date.now() / 1000)) * 1000,
+          );
+        emitConduct(decision);
+      } catch (err) {
+        flow.counters.afterSettleFaults += 1;
+        console.error("fareseal: bookkeeping after settle failed:", err);
+      }
+      return;
+    }
     if (decision.action === "pass") {
       if (decision.voucher !== undefined) {
         c.header("fareseal-voucher", decision.voucher);
         // Old name emitted too until 3.0.0, so un-migrated agents keep the chain.
         c.header("tollbooth-voucher", decision.voucher);
       }
+      // A paid pass settled before the handler (today's settle-then-serve,
+      // or a non-GET in arbiter mode): the point of no return.
+      if (decision.reason === "paid") rb.phase.v = "released";
       await next();
-      // x402 v1 settlement receipt. A local-only verifier has no on-chain
-      // transaction, so `transaction` is "" there.
-      if (decision.reason === "paid" && payment?.ok && via === "v2" && v2)
-        // x402 v2 test mode: the receipt where a v2 buyer reads it.
-        c.header(
-          "payment-response",
-          v2.paymentResponseHeader(cfg, {
-            transaction: payment.transaction ?? "",
-            payer: payment.payer,
-          }),
-        );
-      else if (decision.reason === "paid" && payment?.ok)
-        c.header(
-          "x-payment-response",
-          btoa(
-            JSON.stringify({
-              success: true,
+      // From here nothing Fareseal does may withhold the response.
+      try {
+        // x402 v1 settlement receipt. A local-only verifier has no on-chain
+        // transaction, so `transaction` is "" there.
+        if (decision.reason === "paid" && payment?.ok && via === "v2" && v2)
+          // x402 v2 test mode: the receipt where a v2 buyer reads it.
+          c.header(
+            "payment-response",
+            v2.paymentResponseHeader(cfg, {
               transaction: payment.transaction ?? "",
-              network: cfg.toll.x402.network,
               payer: payment.payer,
             }),
-          ),
+          );
+        else if (decision.reason === "paid" && payment?.ok)
+          c.header(
+            "x-payment-response",
+            btoa(
+              JSON.stringify({
+                success: true,
+                transaction: payment.transaction ?? "",
+                network: cfg.toll.x402.network,
+                payer: payment.payer,
+              }),
+            ),
+          );
+      } catch (err) {
+        console.error(
+          "fareseal: payment-response header failed after settle:",
+          err,
         );
+      }
       return;
     }
     if (decision.action === "offer")
@@ -1216,21 +1600,93 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
     return offerResponse(c, buildOfferBody(cfg), payment);
   };
 
+  /**
+   * Rule B (spec 187 section 8, F2; constitution II.6): what a throw in
+   * Fareseal's own code answers on a request carrying a payment header that
+   * was not passed before step 6. Never origin bytes, except after the point
+   * of no return.
+   */
+  const ruleB = (c: Context, rb: RuleB): Response => {
+    const plan = rb.plan;
+    if (rb.phase.v === "released") {
+      // After a settled answer (or a won served CAS) the body is released.
+      if (plan?.releasable && rb.held) {
+        try {
+          releaseHeld(
+            c,
+            rb.held,
+            plan.releasable.body,
+            plan.releasable.transaction,
+            plan.payer,
+            paymentVia(c),
+          );
+          return c.res;
+        } catch {
+          // fall through: the response already set stays
+        }
+      }
+      return c.res;
+    }
+    if (rb.phase.v === "doubt") return errorOnlyResponse("settle-unconfirmed");
+    if (rb.phase.v === "retry-settled") return errorOnlyResponse("retry-error");
+    // Neither known nor possibly settled: the normal offer; the reservation
+    // goes back (F2). If the offer itself cannot be built, a static bare 402;
+    // if even that fails, a static 503.
+    plan?.release();
+    try {
+      // Drop whatever response the context holds (hono merges an old
+      // response's headers into a new one), then let the offer be built on a
+      // clean context: c.res = undefined marks it finalized with no response.
+      c.res = undefined;
+      c.finalized = false;
+      return offerResponse(c, buildOfferBody(cfg));
+    } catch {
+      try {
+        return new Response(
+          JSON.stringify({ x402Version: 1, error: "payment required" }),
+          {
+            status: 402,
+            headers: {
+              "content-type": "application/json",
+              "cache-control": "no-store",
+            },
+          },
+        );
+      } catch {
+        return new Response(null, { status: 503 });
+      }
+    }
+  };
+
   // Fail open (Constitution II: never block on our own fault). A throw from
   // fareseal's own logic (decide, verify, record, receipts, offers) hands
   // the request to the origin instead of a 500. Errors from the origin, i.e.
   // after next() was called, propagate as before - and next() runs once.
+  // Spec 187 Rule B narrows it (II.6 as amended): a request carrying a
+  // payment header that Fareseal has not passed before step 6 never gets
+  // origin bytes from a Fareseal throw (ruleB above).
   return async (c, next) => {
     let passed = false;
+    const rb: RuleB = { phase: { v: "fresh" }, passedEarly: false };
     const once = () => {
       passed = true;
+      // E3 / Fable N1: Fareseal-Claim never reaches the origin, on any
+      // request. Every origin call goes through here.
+      c.req.raw = withoutHeaders(c.req.raw, [CLAIM_HEADER]);
       return next();
     };
     try {
-      return await handler(c, once);
+      return await handler(c, once, rb);
     } catch (err) {
-      if (passed) throw err;
-      return next();
+      if (!paymentHeaderSent(c) || rb.passedEarly) {
+        if (passed) throw err;
+        return once();
+      }
+      console.error("fareseal: fail closed on a paid request (Rule B):", err);
+      const out = ruleB(c, rb);
+      c.res = undefined;
+      c.res = out;
+      return out;
     }
   };
 }

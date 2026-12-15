@@ -67,6 +67,33 @@ describe("B008 - fail open on an internal error", () => {
   });
 
   it("a throw inside fareseal's own logic hands the request to the origin once", async () => {
+    // No payment header: II.6 fail open, unchanged by spec 187.
+    const a = new Hono();
+    let calls = 0;
+    a.use(
+      fareseal({
+        config: toll("base-sepolia"),
+        x402: { buildOffer, verifyProof },
+        nowS: () => NOW,
+        clientIp: () => {
+          throw new Error("binding bug");
+        },
+      }),
+    );
+    a.get("*", () => {
+      calls += 1;
+      return new Response("content");
+    });
+    const r = await a.request("http://example.com/article", { headers: curl });
+    expect(r.status).toBe(200);
+    expect(await r.text()).toBe("content");
+    expect(calls).toBe(1);
+  });
+
+  // Spec 187 Rule B (constitution II.6 as amended): a request carrying a
+  // payment header that was not passed before step 6 never gets origin bytes
+  // from a Fareseal fault. A verify-only adapter moved nothing: the offer.
+  it("Rule B: a throw on a paid request answers the offer, never the origin", async () => {
     const { a, calls } = app({
       buildOffer,
       verifyProof: () => {
@@ -76,9 +103,73 @@ describe("B008 - fail open on an internal error", () => {
     const r = await a.request("http://example.com/article", {
       headers: { ...curl, "x-payment": "anything" },
     });
+    expect(r.status).toBe(402);
+    const body = (await r.json()) as { accepts?: unknown[] };
+    expect(body.accepts?.length).toBe(1);
+    expect(calls()).toBe(0);
+  });
+
+  it("Rule B: a settling adapter's throw is in doubt: error-only, no offer", async () => {
+    const { a, calls } = app({
+      buildOffer,
+      settles: true,
+      verifyProof: () => {
+        throw new Error("settle bug");
+      },
+    });
+    const r = await a.request("http://example.com/article", {
+      headers: { ...curl, "x-payment": "anything" },
+    });
+    expect(r.status).toBe(402);
+    expect(r.headers.get("cache-control")).toBe("no-store");
+    const body = (await r.json()) as { accepts?: unknown[]; error: string };
+    expect(body.accepts).toBeUndefined();
+    expect(body.error).toMatch(/do not sign a new payment/);
+    expect(calls()).toBe(0);
+  });
+
+  it("Rule B: a payment header on a free path still passes", async () => {
+    const { a, calls } = app({
+      buildOffer,
+      verifyProof: () => {
+        throw new Error("never called");
+      },
+    });
+    const r = await a.request("http://example.com/robots.txt", {
+      headers: { ...curl, "x-payment": "anything" },
+    });
     expect(r.status).toBe(200);
-    expect(await r.text()).toBe("content");
     expect(calls()).toBe(1);
+  });
+
+  it("Fareseal-Claim never reaches the origin, paid or not", async () => {
+    const a = new Hono();
+    const seen: (string | null)[] = [];
+    a.use(
+      fareseal({
+        config: toll("base-sepolia"),
+        x402: { buildOffer, verifyProof },
+        nowS: () => NOW,
+      }),
+    );
+    a.get("*", (c) => {
+      seen.push(c.req.raw.headers.get("fareseal-claim"));
+      return new Response("content");
+    });
+    const token = "69hfZ9NKjfBy4Q83VNHAtzOR1hLkhABvUWVXrICDL7k";
+    await a.request("http://example.com/robots.txt", {
+      headers: { ...curl, "fareseal-claim": token },
+    });
+    await a.request("http://example.com/article", {
+      headers: {
+        "user-agent":
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        accept: "text/html,*/*;q=0.8",
+        "accept-language": "en-US",
+        "fareseal-claim": "not-a-token",
+      },
+    });
+    expect(seen).toEqual([null, null]);
   });
 
   it("a throw from the origin still errors and the origin runs once", async () => {

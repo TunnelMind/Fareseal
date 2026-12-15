@@ -34,6 +34,10 @@ export interface PipelineRequest {
   voucher?: string;
   /** Client IP from a source the binding trusts; absent when it has none. */
   clientIp?: string;
+  /** Fareseal-Claim header, verbatim (spec 187 E3); read only on the payment step. */
+  claimToken?: string;
+  /** The request carried an Upgrade header (spec 187 7.3). */
+  upgrade?: boolean;
 }
 
 export type Identity =
@@ -73,6 +77,12 @@ export type Decision =
       identity: Identity | null;
       /** The re-signed successor voucher to set on the response (AC-3.2). */
       voucher?: string;
+      /**
+       * Spec 187 F1 (settle after serve): the payment passed its pre-handler
+       * checks but has NOT settled. The binding runs the handler, holds a 2xx,
+       * settles, and only then records the paid pass (recordPaid, PASS_PAID).
+       */
+      deferred?: true;
     }
   | { action: "offer"; identity: Identity; body: OfferBody }
   /** Voucher proof-of-possession failed (AC-3.4) — a rejection, not a consequence. */
@@ -92,9 +102,20 @@ export type Decision =
 /** Payment verification is injected: core never imports chain libraries (AC-2.3). */
 export type VerifyPayment = (
   payment: string,
-) =>
-  | { ok: boolean; payer: string | null; reason?: string }
-  | Promise<{ ok: boolean; payer: string | null; reason?: string }>;
+  /** Who this request is, as step 2 read it (spec 187 E3 binds a payment to it). */
+  ctx?: { identity: Identity },
+) => VerifyPaymentResult | Promise<VerifyPaymentResult>;
+
+export interface VerifyPaymentResult {
+  ok: boolean;
+  payer: string | null;
+  reason?: string;
+  /**
+   * Spec 187 F1: `ok` means "passed the pre-handler checks", not "settled".
+   * decide() then records nothing paid; the binding does, after the settle.
+   */
+  deferred?: boolean;
+}
 
 /**
  * R-O3: held repeats per verified agent key per offer window that record no
@@ -126,6 +147,30 @@ export function isOperatorFault(reason?: string): boolean {
 }
 
 /**
+ * Spec 187 settle-after-serve (arbiter mode) refusals for a payment that may
+ * already have moved money, or that Fareseal refused for its own reasons:
+ * never an offer in core, never the consequence, never the ledger. The
+ * bindings answer each error-only (hono's ERROR_ONLY), so no agent is invited
+ * to sign a second payment while its first can still land (spec 187 7.3).
+ */
+const PAID_FLOW_NO_OFFER = new Set([
+  "already-served",
+  "payment-in-flight",
+  "payment-in-use",
+  "nonce-used",
+  "retry-error",
+  "retry-limit",
+  "retry-not-served",
+  "response-too-large",
+  "handler-error",
+  "uncharged-pass-limit",
+  "operator-fault",
+  "head-not-paid",
+  "upgrade-not-paid",
+  "malformed-claim",
+]);
+
+/**
  * Step 6 (R002 L3/L7): a rejected payment that records no offer. Operator
  * faults, plus two answers where the payer may already have paid: a settle
  * with an unusable transaction id, and a non-2xx claiming settled:true.
@@ -143,7 +188,8 @@ export function isNoOfferFault(reason?: string): boolean {
   return (
     isOperatorFault(reason) ||
     reason === "no-transaction-id" ||
-    reason === "settle-unconfirmed"
+    reason === "settle-unconfirmed" ||
+    (reason !== undefined && PAID_FLOW_NO_OFFER.has(reason))
   );
 }
 
@@ -384,8 +430,12 @@ export async function decide(
   // would hold the offer open for as long as the hold lasts.
   let ledgerOffer = true;
   if (req.payment !== undefined && deps.verifyPayment) {
-    const paid = await deps.verifyPayment(req.payment);
+    const paid = await deps.verifyPayment(req.payment, { identity });
     if (paid.ok) {
+      // Spec 187 F1: a deferred pass has not settled yet. The paid stats and
+      // PASS_PAID come after a successful settle, never here.
+      if (paid.deferred === true)
+        return { action: "pass", reason: "paid", identity, deferred: true };
       if (identity.kind === "agent")
         deps.ledger?.recordPaid(identity.agentKey, nowMs);
       return { action: "pass", reason: "paid", identity };
