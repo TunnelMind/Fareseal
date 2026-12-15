@@ -499,6 +499,24 @@ for (const [name, make] of ADAPTERS) {
       warn.mockRestore();
     });
 
+    it("E5: an absent or non-boolean receipt_logged serves as settled", async () => {
+      const h = make();
+      h.arb.queue(
+        "settle",
+        { status: "ok", data: { answer: "settled", tx: TX_A } },
+        {
+          status: "ok",
+          data: { answer: "settled", tx: TX_A, receipt_logged: "no" },
+        },
+      );
+      expect((await h.send("/article", { "x-payment": pay() })).status).toBe(
+        200,
+      );
+      expect((await h.send("/article", { "x-payment": pay() })).status).toBe(
+        200,
+      );
+    });
+
     it("F4: burned answers nonce-used (safe to sign); expired answers expired", async () => {
       const h = make();
       const p = pay();
@@ -853,6 +871,23 @@ describe("spec 187 (hono only)", () => {
     const b = await bodyOf(r);
     expect(b.error).toMatch(/may have settled/);
     expect(b.accepts).toBeUndefined();
+  });
+
+  it("E5: a run that throws after a take calls neither keep nor return", async () => {
+    const h = honoHarness();
+    const p = pay();
+    const binding = await requestBinding(
+      requestBindingInputOf(`${SITE}/article`, "GET"),
+    );
+    h.arb.seed(p, { state: "settled", binding });
+    h.arb.queue("served", "throw");
+    const r = await h.send("/article", { "x-payment": p });
+    expect(r.status).toBe(402);
+    expect((await bodyOf(r)).error).toMatch(/may have settled/);
+    const slotCalls = h.arb.ops("retry-slot").map((c) => c.body.action);
+    expect(slotCalls).toEqual(["take"]);
+    // The slot stays held until its lease converts it.
+    expect(h.arb.row(p)?.slots.size).toBe(1);
   });
 
   it("F2: a throw in the F0 verify call (before any settle) answers the offer", async () => {

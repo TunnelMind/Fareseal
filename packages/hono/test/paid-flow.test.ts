@@ -175,3 +175,68 @@ describe("spec 187 core: a deferred pass records nothing paid at decide()", () =
     expect(recorded).toBe(0);
   });
 });
+
+describe("spec 187 E5: retry with a fresh Web Bot Auth signature", () => {
+  it("the old Signature resent on a retry of a K-bound row is a 409 (settle-unconfirmed); a fresh one from K is served once", async () => {
+    const bot = await makeAgent();
+    const arb = new FakeArbiter();
+    let now = NOW;
+    let abort: AbortController | null = null;
+    const app = new Hono();
+    app.use(
+      fareseal({
+        config: CFG,
+        fetchDirectory: dirWith(bot.jwk),
+        nowS: () => now,
+        x402: { buildOffer, verifyProof, settles: true },
+        arbiter: { client: arb.client, verifyLocal: verifyProof },
+      }),
+    );
+    let runs = 0;
+    app.all("*", () => {
+      runs += 1;
+      abort?.abort();
+      return new Response("paid content");
+    });
+    const send = async (
+      wba: Awaited<ReturnType<typeof signedRequest>>,
+      xPayment: string,
+      signal?: AbortSignal,
+    ) =>
+      app.request("http://example.com/article", {
+        headers: {
+          "user-agent": "curl/8.7.1",
+          accept: "*/*",
+          signature: wba.signature,
+          "signature-input": wba.signatureInput,
+          "signature-agent": wba.signatureAgent,
+          "x-payment": xPayment,
+        },
+        ...(signal ? { signal } : {}),
+      });
+    const p = pay();
+    const first = await signedRequest(bot, { expires: NOW + 60 });
+    abort = new AbortController();
+    await send(first, p, abort.signal).catch(() => {});
+    abort = null;
+    // Settled, bound to K, never served (the client left).
+    expect(arb.ops("settle")).toHaveLength(1);
+    const row = [...arb.rows.values()][0];
+    expect(row?.thumb).toBe(bot.keyid);
+    expect(row?.served).toBe(false);
+
+    now = NOW + 200; // the old signature is now stale: read as anonymous
+    const stale = await send(first, p);
+    expect(stale.status).toBe(402);
+    expect(((await stale.json()) as { error: string }).error).toMatch(
+      /do not sign a new payment/,
+    );
+    const fresh = await signedRequest(bot, {
+      created: now,
+      expires: now + 60,
+    });
+    const ok = await send(fresh, p);
+    expect(ok.status).toBe(200);
+    expect(runs).toBe(2);
+  });
+});
