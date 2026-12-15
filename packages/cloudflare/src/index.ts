@@ -55,6 +55,8 @@ import {
 import {
   fareseal,
   makeArbiterClient,
+  type PaidFlowCounters,
+  type PaidReceiptHooks,
   type X402Adapter,
   type X402VerifyResult,
 } from "@tunnelmindai/fareseal-hono";
@@ -180,16 +182,27 @@ export interface CloudflareFaresealOptions {
     handlerBudgetMs?: number;
     /** Per-response hold cap, bytes (default 8 MiB, at most 32 MiB). */
     maxResponseBytes?: number;
+    /** The flow's per-isolate counters (newPaidFlowCounters()), filled in place. */
+    counters?: PaidFlowCounters;
     /**
      * Required. The operator states that this Pages project's runtime aborts
-     * `request.signal` when the client disconnects: a compatibility date of
-     * 2026-11-17 or later, or the `enable_request_signal` compatibility flag
-     * (and not `disable_request_signal`). Without it arbiter mode refuses to
+     * `request.signal` when the client disconnects: set the
+     * `enable_request_signal` compatibility flag explicitly (and not
+     * `disable_request_signal`); do not rely on a compatibility date that
+     * may turn it on by default (Fable L3 r2 on #25). Without it arbiter mode refuses to
      * start (ConfigError: a payment header gets 503), because a signal that
      * never fires would mark `served` for a client that is gone (spec 187 F4).
      */
     requestSignal: "fires-on-disconnect";
   };
+  /**
+   * Spec 187 F6: paid-request receipts (default off), with `arbiter` only.
+   * The receipt key's secret is read from env FARESEAL_RECEIPT_KEY
+   * (base64url, 32 bytes): a key of its own, never FARESEAL_SITE_KEY
+   * (constitution III.10). Missing, or equal to the site key: no receipts,
+   * and serving is unchanged.
+   */
+  paidReceipts?: Omit<PaidReceiptHooks, "key"> & { kid: string; iss: string };
   /** Periodic signed traffic snapshots (requires FARESEAL_SITE_KEY). */
   snapshots?: { url: string; intervalMs?: number };
   /**
@@ -776,6 +789,18 @@ function makeAssetsExists(
   };
 }
 
+/**
+ * A base64url (or standard base64) Ed25519 seed of exactly 32 bytes, or null
+ * when the text does not decode or has another length. Never throws.
+ */
+function decodeSeed(text: string): Uint8Array | null {
+  try {
+    const bytes = fromBase64Url(text);
+    return bytes.length === 32 ? bytes : null;
+  } catch {
+    return null;
+  }
+}
 /** The Pages middleware: `export const onRequest = createPagesMiddleware({...})`. */
 export function createPagesMiddleware(
   opts: CloudflareFaresealOptions,
@@ -809,14 +834,22 @@ export function createPagesMiddleware(
         "fires-on-disconnect"
     )
       throw new ConfigError(
-        'arbiter.requestSignal must be "fires-on-disconnect": set the Pages compatibility date to 2026-11-17 or later, or the enable_request_signal compatibility flag',
+        'arbiter.requestSignal must be "fires-on-disconnect": set the enable_request_signal compatibility flag on the Pages project',
       );
     const envMarker = faresealEnvMarker(env);
 
     let siteKeys: SiteKeyPair | null = null;
     let sitePub: string | null = null;
     if (seed !== "") {
-      const secret = fromBase64Url(seed);
+      // Fable M1 r2 on #26: a malformed site key is an operator error. A plain
+      // throw here would fail open (no payment header: the origin, unpaid);
+      // a ConfigError is the broken state (payment header 503, /robots.txt
+      // passes, anything else surfaces), never fail-open.
+      const secret = decodeSeed(seed);
+      if (secret === null)
+        throw new ConfigError(
+          "FARESEAL_SITE_KEY is not a base64url Ed25519 seed of 32 bytes",
+        );
       const pub = await publicKeyOf(secret);
       siteKeys = { secret, pub };
       sitePub = toBase64Url(pub);
@@ -861,6 +894,39 @@ export function createPagesMiddleware(
     const settling = Boolean(
       (opts.settle || opts.arbiter) && settleToken !== "",
     );
+    let paidReceipts: PaidReceiptHooks | undefined;
+    if (opts.paidReceipts && opts.arbiter) {
+      const receiptSeed = readEnv(env, "RECEIPT_KEY");
+      if (receiptSeed === "")
+        console.warn(
+          "fareseal: paidReceipts set but FARESEAL_RECEIPT_KEY is empty; no paid receipts",
+        );
+      else {
+        // Fable M1 r2 on #26: the receipt hooks are optional, so an unusable
+        // receipt key turns them off (logged once per isolate, at the state
+        // build) and never touches serving: no throw out of the state build.
+        const secret = decodeSeed(receiptSeed);
+        // III.10 (Fable L1 on #26): compared as decoded bytes, so one seed
+        // written two ways (padding, either base64 alphabet) is still caught.
+        const site = siteKeys?.secret ?? null;
+        if (secret === null)
+          console.error(
+            "fareseal: FARESEAL_RECEIPT_KEY is not a base64url Ed25519 seed of 32 bytes; no paid receipts",
+          );
+        else if (
+          site !== null &&
+          site.length === secret.length &&
+          site.every((x, i) => x === secret[i])
+        )
+          console.error(
+            "fareseal: FARESEAL_RECEIPT_KEY equals FARESEAL_SITE_KEY; paid receipts need a separate key (III.10); none written",
+          );
+        else {
+          const { kid, iss, ...rest } = opts.paidReceipts;
+          paidReceipts = { ...rest, key: { secret, kid, iss } };
+        }
+      }
+    }
     const app = new Hono<{
       Bindings: {
         NEXT: (req?: Request) => Response | Promise<Response>;
@@ -898,7 +964,11 @@ export function createPagesMiddleware(
                 ...(opts.arbiter.maxResponseBytes !== undefined
                   ? { maxResponseBytes: opts.arbiter.maxResponseBytes }
                   : {}),
+                ...(opts.arbiter.counters !== undefined
+                  ? { counters: opts.arbiter.counters }
+                  : {}),
               },
+              ...(paidReceipts ? { paidReceipts } : {}),
             }
           : opts.settle && routedFetch
             ? {
@@ -1004,6 +1074,7 @@ export function createPagesMiddleware(
         toml,
         readEnv(context.env, "SITE_KEY") ? "k" : "",
         readEnv(context.env, "SETTLE_TOKEN") ? "s" : "",
+        readEnv(context.env, "RECEIPT_KEY") ? "r" : "",
         opts.binding !== undefined && context.env[opts.binding] ? "b" : "",
         readEnv(context.env, "ENV"),
       ].join("|");

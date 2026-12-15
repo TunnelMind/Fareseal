@@ -3233,12 +3233,20 @@ describe("per-payer in-flight settles are reserved (spec 006 T004, R-O1)", () =>
       // records that a site key is set, so the repaired env has the same key
       // and would be handed a cached rejection if one were kept.
       const bad = { ...envOf(b), FARESEAL_SITE_KEY: "!!!" };
-      const failed = await Promise.all(
+      const failed = await Promise.allSettled(
         [1, 2, 3].map(() => mw(ctx("/r", agent(), bad))),
       );
-      // Existing behaviour for a non-config build error: fail open.
-      for (const r of failed) expect(await r.text()).toBe("site content");
-      expect(err).toHaveBeenCalledTimes(3);
+      // Fable M1 r2 on #26: a malformed site key is a ConfigError (the broken
+      // state), never fail-open: without a payment header it surfaces.
+      for (const r of failed) {
+        expect(r.status).toBe("rejected");
+        if (r.status === "rejected")
+          expect(String(r.reason)).toMatch(/FARESEAL_SITE_KEY/);
+      }
+      expect(
+        err.mock.calls.some((c) => String(c[0]).includes("failed open")),
+      ).toBe(false);
+      err.mockRestore();
       const good = {
         ...envOf(b),
         FARESEAL_SITE_KEY: toBase64Url(generateSecretKey()),

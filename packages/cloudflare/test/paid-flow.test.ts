@@ -9,6 +9,7 @@ import {
   ConfigError,
   requestBinding,
   requestBindingInputOf,
+  toBase64Url,
 } from "@tunnelmindai/fareseal-core";
 import {
   fareseal,
@@ -659,9 +660,15 @@ for (const [name, make] of ADAPTERS) {
       const arb = new FakeArbiter();
       const ga = gate();
       const gb = gate();
+      // Each origin opens its "reached" gate: an origin runs only after its
+      // F0 verify answered, so both reached = both past verify (Fable L2 /
+      // Opus L-r2-1 r2 on #25: no sleep).
+      const reachedA = gate();
+      const reachedB = gate();
       const a = make({
         arb,
         origin: async () => {
+          reachedA.open();
           await ga.wait;
           return new Response("paid content");
         },
@@ -669,6 +676,7 @@ for (const [name, make] of ADAPTERS) {
       const b = make({
         arb,
         origin: async () => {
+          reachedB.open();
           await gb.wait;
           return new Response("paid content");
         },
@@ -682,7 +690,8 @@ for (const [name, make] of ADAPTERS) {
       });
       const pa = a.send("/article", { "x-payment": p });
       const pb = b.send("/article", { "x-payment": p });
-      await new Promise((r) => setTimeout(r, 20)); // both past F0 verify
+      await Promise.all([reachedA.wait, reachedB.wait]); // both past F0 verify
+      expect(arb.ops("verify")).toHaveLength(2);
       ga.open();
       const ra = await pa;
       expect(ra.status).toBe(402);
@@ -788,15 +797,25 @@ for (const [name, make] of ADAPTERS) {
       const g = gate();
       let n = 0;
       const MB30 = 30 * 1024 * 1024;
+      // A stream's second pull means its first 30 MiB chunk was read: both
+      // second pulls reached = both holding 30 MiB (no sleep).
+      const consumed = [gate(), gate()];
       const h = make({
         maxResponseBytes: 32 * 1024 * 1024,
         origin: () => {
           n += 1;
+          const mine = consumed[n - 1];
+          let pulls = 0;
           if (n <= 2)
             return new Response(
               new ReadableStream({
-                async start(ctl) {
-                  ctl.enqueue(new Uint8Array(MB30));
+                async pull(ctl) {
+                  pulls += 1;
+                  if (pulls === 1) {
+                    ctl.enqueue(new Uint8Array(MB30));
+                    return;
+                  }
+                  mine?.open();
                   await g.wait;
                   ctl.close();
                 },
@@ -809,7 +828,8 @@ for (const [name, make] of ADAPTERS) {
       });
       const one = h.send("/a", { "x-payment": pay() });
       const two = h.send("/b", { "x-payment": pay() });
-      await new Promise((r) => setTimeout(r, 50)); // both holding 30 MiB
+      await Promise.all(consumed.map((c) => c.wait)); // both holding 30 MiB
+      await new Promise((r) => setImmediate(r)); // let both counts land
       const three = await h.send("/c", { "x-payment": pay() });
       expect(three.status).toBe(402);
       expect((await bodyOf(three)).error).toMatch(/exceeded the size/);
@@ -822,9 +842,11 @@ for (const [name, make] of ADAPTERS) {
     it("F4: concurrent retries in two isolates: the second gets payment-in-flight while the first holds the slot, then already-served", async () => {
       const arb = new FakeArbiter();
       const g = gate();
+      const reached = gate(); // A's origin runs only after A took the slot
       const a = make({
         arb,
         origin: async () => {
+          reached.open();
           await g.wait;
           return new Response("paid content");
         },
@@ -833,7 +855,7 @@ for (const [name, make] of ADAPTERS) {
       const p = pay();
       arb.seed(p, { state: "settled", binding: await bindingOf("/article") });
       const pa = a.send("/article", { "x-payment": p });
-      await new Promise((r) => setTimeout(r, 20));
+      await reached.wait;
       const rb1 = await b.send("/article", { "x-payment": p });
       expect((await bodyOf(rb1)).error).toMatch(/being settled by another/);
       g.open();
@@ -958,17 +980,19 @@ for (const [name, make] of ADAPTERS) {
         claim: String(h.arb.ops("verify")[0]?.body.claim_hash),
       });
       const g = gate();
+      const holding = gate();
       const inner = h.arb.client;
       let held = false;
       h.arb.client = async (op, body) => {
         if (op === "retry-slot" && body.claim_hash === null && !held) {
           held = true;
+          holding.open();
           await g.wait;
         }
         return inner(op, body);
       };
       const observer = h.send("/article", { "x-payment": q }); // no claim
-      await new Promise((r) => setTimeout(r, 20));
+      await holding.wait;
       const agentRetry = await h.send("/article", {
         "x-payment": q,
         "fareseal-claim": CLAIM,
@@ -1039,6 +1063,7 @@ describe("spec 187 (hono only)", () => {
     app.onError((_e, c) => c.text("looks fine", 200));
     app.use(
       fareseal({
+        clientIp: () => "198.51.100.9", // required in arbiter mode
         config: toml(),
         x402: { buildOffer, verifyProof, settles: true },
         arbiter: {
@@ -1067,6 +1092,7 @@ describe("spec 187 (hono only)", () => {
     let calls = 0;
     app.use(
       fareseal({
+        clientIp: () => "198.51.100.9", // required in arbiter mode
         config: toml(),
         x402: { buildOffer, verifyProof, settles: true },
         arbiter: {
@@ -1255,5 +1281,41 @@ describe("spec 187 Pages broken state (II.6/II.7)", () => {
 
   it("no payment header: the ConfigError still surfaces", async () => {
     await expect(run("/article", {})).rejects.toThrow(ConfigError);
+  });
+
+  it("Fable M1 r2 on #26: a malformed FARESEAL_SITE_KEY is the broken state, never fail-open", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    // Not base64 at all; valid base64 of 31 bytes; valid base64 of 33 bytes.
+    for (const bad of [
+      "!!!not base64!!!",
+      toBase64Url(new Uint8Array(31).fill(1)),
+      toBase64Url(new Uint8Array(33).fill(1)),
+    ]) {
+      const mw = createPagesMiddleware({
+        config: toml(),
+        arbiter: { url: ARBITER_URL, requestSignal: "fires-on-disconnect" },
+        fetch: async () => new Response("{}"),
+      });
+      let origin = 0;
+      const call = (path: string, headers: Record<string, string>) =>
+        mw({
+          request: new Request(`${SITE}${path}`, {
+            headers: { ...agent(), ...headers },
+          }),
+          env: { FARESEAL_SETTLE_TOKEN: "t", FARESEAL_SITE_KEY: bad },
+          next: async () => {
+            origin += 1;
+            return new Response("paid content");
+          },
+        });
+      expect((await call("/article", { "x-payment": pay() })).status).toBe(503);
+      expect((await call("/robots.txt", {})).status).toBe(200);
+      expect(origin).toBe(1); // robots only
+      // An unpaid agent on a paid route: the ConfigError surfaces; the
+      // origin is never reached (on main this served the content).
+      await expect(call("/article", {})).rejects.toThrow(/FARESEAL_SITE_KEY/);
+      expect(origin).toBe(1);
+    }
+    err.mockRestore();
   });
 });

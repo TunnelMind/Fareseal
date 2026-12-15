@@ -37,6 +37,11 @@ export type LocalVerify = (
 export interface PaidFlowOptions {
   /** The F0 arbiter (makeArbiterClient). Its presence turns this flow on. */
   client: ArbiterClient;
+  /**
+   * Where the flow counts (filled in place, per isolate): pass your own
+   * object (newPaidFlowCounters()) to read them. Counts only, no payer.
+   */
+  counters?: PaidFlowCounters;
   /** Local verifyProof: signature, recipient, value, asset, network, window. */
   verifyLocal: LocalVerify;
   /**
@@ -177,6 +182,20 @@ export interface FinishContext {
   waitUntil: ((p: Promise<unknown>) => void) | undefined;
   /** The handler deadline (ms since epoch), started before next(). */
   deadlineMs: number;
+  /**
+   * Spec 187 F6: called once when this request's settle answered (settled,
+   * or already-settled), from inside the settle's own waitUntil promise,
+   * whether or not the client is still there: the money moved, so the
+   * receipt is written even when nothing is released (F4). On the retry
+   * path, called once the run holds a 2xx for a payment whose row this
+   * isolate's verify or lookup moved to settled (receiptLogged set). Must
+   * not throw; a throw is swallowed.
+   */
+  onSettled?: (s: {
+    own: boolean;
+    transaction: string;
+    receiptLogged?: boolean;
+  }) => void;
 }
 
 const ADDR = /^0x[0-9a-fA-F]{40}$/;
@@ -239,17 +258,38 @@ const answerOf = (r: ArbiterReply): string | undefined =>
 export interface PaidFlowCounters {
   /** E5: settle answers with receipt_logged:false (data-api's record is behind). */
   receiptLoggedFalse: number;
+  /**
+   * F6 (Opus/Fable M1 on #26): verify or lookup answers here that moved a row
+   * to settled (they carry receipt_logged), so this isolate owes the receipt.
+   */
+  receiptsOwed: number;
+  /** ... of which a retry run here held a 2xx and handed the receipt on. */
+  receiptsOwedWritten: number;
   /** F1 point of no return: throws after a settled answer that were logged and swallowed. */
   afterSettleFaults: number;
+  /**
+   * F4 (Opus L-r2-2 on #25): retries entered from this isolate's memory
+   * (already-settled or settle-unconfirmed). By design they make no settle
+   * call, so they skip the settle bucket and the payer cooldown; only the
+   * arbiter's retry slot and the mismatch throttle bound them. A rate that
+   * climbs here is a client hammering lookup/take with one payment.
+   */
+  rememberedRetries: number;
 }
+
+/** A zeroed PaidFlowCounters, to pass as `arbiter.counters` and read. */
+export const newPaidFlowCounters = (): PaidFlowCounters => ({
+  receiptLoggedFalse: 0,
+  receiptsOwed: 0,
+  receiptsOwedWritten: 0,
+  afterSettleFaults: 0,
+  rememberedRetries: 0,
+});
 
 export class PaidFlow {
   readonly budgetMs: number;
   readonly capBytes: number;
-  readonly counters: PaidFlowCounters = {
-    receiptLoggedFalse: 0,
-    afterSettleFaults: 0,
-  };
+  readonly counters: PaidFlowCounters;
   private readonly client: ArbiterClient;
   private readonly verifyLocal: LocalVerify;
   // Keyed `${payer}:${nonce as a number}`, the EIP-3009 identity.
@@ -272,8 +312,15 @@ export class PaidFlow {
     { n: number; startMs: number }
   >();
   private held = 0;
+  /**
+   * F6 / Q5: payments whose row a verify or lookup answer of THIS isolate
+   * moved to settled (only that call carries receipt_logged): the receipt is
+   * written by the first retry run here that holds a 2xx for it.
+   */
+  private readonly receiptOwed = new Map<string, boolean>();
 
   constructor(opts: PaidFlowOptions) {
+    this.counters = opts.counters ?? newPaidFlowCounters();
     this.client = opts.client;
     this.verifyLocal = opts.verifyLocal;
     const budget = opts.handlerBudgetMs ?? HANDLER_BUDGET_MS_DEFAULT;
@@ -289,6 +336,13 @@ export class PaidFlow {
   /** F1 "Budgets": handler budget + settle timeout + 20 s. */
   get reservationTtlMs(): number {
     return this.budgetMs + ARBITER_SETTLE_TIMEOUT_MS + 20_000;
+  }
+
+  /** Note an answer that moved a row to settled (it carries receipt_logged). */
+  private oweReceipt(key: string, data: Record<string, unknown>): void {
+    if (typeof data.receipt_logged !== "boolean") return;
+    if (!this.receiptOwed.has(key)) this.counters.receiptsOwed += 1;
+    remember(this.receiptOwed, key, data.receipt_logged);
   }
 
   /** @internal test hook: the sizes of the per-isolate maps. */
@@ -464,6 +518,7 @@ export class PaidFlow {
     // makes no settle call, so neither the cooldown nor the settle bucket
     // (which protect the settle) applies to it.
     if (entered === "seen" || entered === "memory") {
+      this.counters.rememberedRetries += 1;
       const r = await this.retryPath(plan, entered, phase);
       if (r !== "fresh") return r;
       phase.v = "fresh"; // memory-entered and the lookup said unused (F2)
@@ -539,6 +594,11 @@ export class PaidFlow {
       case "operator_fault":
         return done(refuse("operator-fault"));
       case "settled":
+        // A row released failed whose transfer then landed is moved by this
+        // verify call, which then carries receipt_logged (data-api).
+        if (v.status === "ok") this.oweReceipt(key, v.data);
+        entered = "verify";
+        break;
       case "unknown":
       case "in_flight":
         entered = "verify";
@@ -636,6 +696,9 @@ export class PaidFlow {
       case "settled": {
         const tx = l.data.tx;
         if (typeof tx === "string" && TX.test(tx)) plan.transaction = tx;
+        // A settle that timed out and landed later is resolved here, by the
+        // lookup, which then carries receipt_logged (M1 on #26).
+        this.oweReceipt(plan.key, l.data);
         return this.retrySettled(plan, phase);
       }
       case "burned":
@@ -731,9 +794,10 @@ export class PaidFlow {
     plan: Plan,
     phase: { v: Phase },
     waitUntil?: (p: Promise<unknown>) => void,
+    onSettled?: FinishContext["onSettled"],
   ): Promise<
-    | { kind: "settled"; transaction: string }
-    | { kind: "already"; transaction: string }
+    | { kind: "settled"; transaction: string; receiptLogged?: boolean }
+    | { kind: "already"; transaction: string; receiptLogged?: boolean }
     | { kind: "refuse"; reason: string }
   > {
     phase.v = "doubt"; // from the settle request until its answer is parsed (F2)
@@ -768,9 +832,33 @@ export class PaidFlow {
             "fareseal: arbiter settled a payment but its payment record write failed (receipt_logged:false); data-api's record is behind",
           );
         }
+        // Present only on the call that moved the row into settled (F0).
+        const logged =
+          typeof r.data.receipt_logged === "boolean"
+            ? { receiptLogged: r.data.receipt_logged }
+            : {};
+        // F6 (Fable L2 on #26): the receipt starts here, inside the promise
+        // the runtime keeps alive, so a client abort cannot stop it.
+        try {
+          onSettled?.({
+            own: a === "settled",
+            transaction: tx.toLowerCase(),
+            ...logged,
+          });
+        } catch {
+          this.counters.afterSettleFaults += 1;
+        }
         return a === "settled"
-          ? { kind: "settled" as const, transaction: tx.toLowerCase() }
-          : { kind: "already" as const, transaction: tx.toLowerCase() };
+          ? {
+              kind: "settled" as const,
+              transaction: tx.toLowerCase(),
+              ...logged,
+            }
+          : {
+              kind: "already" as const,
+              transaction: tx.toLowerCase(),
+              ...logged,
+            };
       }
       switch (a) {
         case "unknown":
@@ -927,7 +1015,7 @@ export class PaidFlow {
     try {
       let transaction: string;
       if (!retry) {
-        const s = await this.settle(plan, phase, ctx.waitUntil);
+        const s = await this.settle(plan, phase, ctx.waitUntil, ctx.onSettled);
         if (s.kind === "refuse") {
           // A definite answer gives the reservation back; settle-unconfirmed
           // keeps it until its TTL, as today's row 3a.
@@ -944,6 +1032,23 @@ export class PaidFlow {
       } else {
         transaction = plan.transaction ?? "";
         phase.v = "retry-settled";
+        // M1 on #26: a row this isolate's verify or lookup moved to settled
+        // owes its receipt; the first held 2xx of a retry here writes it,
+        // whether or not this run is then released (the money moved).
+        const owed = this.receiptOwed.get(plan.key);
+        if (owed !== undefined && TX.test(transaction)) {
+          this.receiptOwed.delete(plan.key);
+          this.counters.receiptsOwedWritten += 1;
+          try {
+            ctx.onSettled?.({
+              own: false,
+              transaction: transaction.toLowerCase(),
+              receiptLogged: owed,
+            });
+          } catch {
+            this.counters.afterSettleFaults += 1;
+          }
+        }
       }
       if (!ctx.connected()) {
         // F4: the client left. Nothing is released, so `served` stays unset

@@ -45,6 +45,26 @@ export {
   thumbprintOfKey,
 } from "./paid.js";
 export type {
+  PaidIdentity,
+  PaidReceipt,
+  PaidReceiptInput,
+  PaidReceiptKey,
+  PaidReceiptSalts,
+} from "./paid-receipt.js";
+export {
+  buildPaidReceipt,
+  CAIP2,
+  FARESEAL_CTY,
+  newReceiptId,
+  offerRef,
+  PAID_LABELS,
+  PAID_RECEIPT_SUB,
+  PAID_RECEIPT_V,
+  paidCommitment,
+  paidIdentityOf,
+  paidProtectedHeader,
+} from "./paid-receipt.js";
+export type {
   Decision,
   Identity,
   OfferBody,
@@ -53,6 +73,7 @@ export type {
   PipelineRequest,
   VerifyPayment,
   VerifyPaymentResult,
+  WbaFacts,
 } from "./pipeline.js";
 export {
   buildOfferBody,
@@ -62,6 +83,7 @@ export {
   isNoOfferFault,
   isOperatorFault,
   verifiedPass,
+  wbaFactsOf,
 } from "./pipeline.js";
 export type { Receipt, ReceiptFacts, ReceiptType } from "./receipt.js";
 export {

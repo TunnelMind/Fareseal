@@ -26,6 +26,7 @@ import {
   type PipelineDeps,
   type PipelineRequest,
   parseConfig,
+  parseContentDigest,
   type ReceiptFacts,
   ReceiptReporter,
   receiptFactsFor,
@@ -38,9 +39,16 @@ import type { ArbiterClient } from "./arbiter.js";
 import {
   type LocalVerify,
   PaidFlow,
+  type PaidFlowCounters,
   type Phase,
   type Plan,
 } from "./paid-flow.js";
+import {
+  newPaidReceiptCounters,
+  type PaidReceiptCounters,
+  type PaidReceiptHooks,
+  writePaidReceipt,
+} from "./receipts.js";
 
 export type {
   ArbiterClient,
@@ -59,11 +67,19 @@ export {
   HANDLER_BUDGET_MS_DEFAULT,
   ISOLATE_HOLD_CAP,
   MISMATCH_LIMIT,
+  newPaidFlowCounters,
   RESPONSE_CAP_DEFAULT,
   RESPONSE_CAP_MAX,
   UNCHARGED_PER_PAYER,
   UNCHARGED_PER_PAYMENT,
 } from "./paid-flow.js";
+export type {
+  PaidFacts,
+  PaidReceiptCounters,
+  PaidReceiptHooks,
+  PaidReceiptStoreRecord,
+} from "./receipts.js";
+export { newPaidReceiptCounters, writePaidReceipt } from "./receipts.js";
 
 /**
  * Spec 187 settle after serve (F1-F5). Present = on (opt-in by URL, 7.3
@@ -80,6 +96,12 @@ export interface ArbiterOptions {
   /** Per-response hold cap, bytes (default 8 MiB, at most 32 MiB). */
   maxResponseBytes?: number;
   /**
+   * The flow's per-isolate counters, filled in place: pass
+   * newPaidFlowCounters() and read it (receiptsOwed, receiptsOwedWritten,
+   * rememberedRetries, afterSettleFaults, receiptLoggedFalse).
+   */
+  counters?: PaidFlowCounters;
+  /**
    * The operator states that the runtime aborts the incoming request's
    * `signal` when the client disconnects (spec 187 F4: an abort after the
    * settle leaves `served` unset, so the agent's retry is served). Required:
@@ -87,7 +109,8 @@ export interface ArbiterOptions {
    * never fires would mark `served` for a client that is gone (paid, never
    * served). It fires on Node (@hono/node-server), Bun and Deno; on
    * Cloudflare Workers and Pages only with the `enable_request_signal`
-   * compatibility flag, on by default from compatibility date 2026-11-17.
+   * compatibility flag: set it explicitly rather than relying on a
+   * compatibility date that turns it on by default.
    */
   requestSignal: "fires-on-disconnect";
 }
@@ -198,6 +221,11 @@ export interface FaresealOptions {
    * the same arbiter). Absent: today's settle-then-serve.
    */
   arbiter?: ArbiterOptions;
+  /**
+   * Spec 187 F6: the optional paid-receipt hooks (writer, store, log),
+   * default off. Used only with `arbiter`: one receipt per settled payment.
+   */
+  paidReceipts?: PaidReceiptHooks;
   /** The maze handler; serves the prefix and receives consequence redirects. */
   maze?: MazeHandler;
   /** The Stripe adapter; mounts the webhook and redemption routes. */
@@ -836,6 +864,13 @@ interface RuleB {
    * Rule B calls it after running the origin itself (H1 on #25).
    */
   stamp?: () => void;
+  /**
+   * F6: the receipt of a non-GET settled through the arbiter before its
+   * handler, written once the origin answered a 2xx (a receipt never names a
+   * non-2xx: charged_on_error). Called after the origin ran, on the normal
+   * path and on Rule B's H1 path alike.
+   */
+  afterOrigin?: () => void;
 }
 
 /**
@@ -933,13 +968,15 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
       "fires-on-disconnect"
   )
     throw new Error(
-      'arbiter mode needs arbiter.requestSignal: "fires-on-disconnect" (Workers/Pages: the enable_request_signal compatibility flag, default from 2026-11-17)',
+      'arbiter mode needs arbiter.requestSignal: "fires-on-disconnect" (Workers/Pages: set the enable_request_signal compatibility flag)',
     );
-  // Fable L5 on #25: the mismatch throttle keys on the client; without a
-  // client IP an anonymous observer shares one isolate-wide key.
+  // Fable L5 on #25 / L1 r2 on #25: the mismatch throttle keys on the
+  // client; without a client IP every anonymous client shares one
+  // isolate-wide key, so one client's mismatches would throttle every
+  // anonymous payer. Required in arbiter mode, like requestSignal.
   if (options.arbiter && options.clientIp === undefined)
-    console.warn(
-      "fareseal: arbiter mode without options.clientIp: request mismatches from anonymous clients share one throttle key",
+    throw new Error(
+      "arbiter mode needs options.clientIp (a client IP source you trust): the request-mismatch throttle keys on it",
     );
   const flow =
     options.arbiter && options.x402 && cfg.toll.x402.enabled
@@ -952,12 +989,97 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
           ...(options.arbiter.maxResponseBytes !== undefined
             ? { maxResponseBytes: options.arbiter.maxResponseBytes }
             : {}),
+          ...(options.arbiter.counters !== undefined
+            ? { counters: options.arbiter.counters }
+            : {}),
         })
       : undefined;
   if (options.arbiter && !flow)
     console.warn(
       "fareseal: an arbiter is configured but x402 is not enabled; settle after serve does nothing",
     );
+  // III.10 (Opus L1 / Fable L1 on #26): a receipt key is never the site key.
+  // Compared as decoded key bytes; equal keys write no paid receipt.
+  const sameKey = (a: Uint8Array, b: Uint8Array): boolean =>
+    a.length === b.length && a.every((x, i) => x === b[i]);
+  // Fable M1 r2 on #26: an unusable receipt key (not 32 bytes) turns the
+  // optional hooks off, logged once here; serving is never touched.
+  const receiptSecret: unknown = options.paidReceipts?.key?.secret;
+  const receiptKeyUsable =
+    receiptSecret instanceof Uint8Array && receiptSecret.length === 32;
+  if (options.paidReceipts !== undefined && !receiptKeyUsable)
+    console.error(
+      "fareseal: paidReceipts.key.secret is not a 32-byte Ed25519 seed; no paid receipts",
+    );
+  const receiptKeyIsSiteKey =
+    options.paidReceipts !== undefined &&
+    receiptKeyUsable &&
+    options.siteKeys !== undefined &&
+    options.siteKeys.secret instanceof Uint8Array &&
+    sameKey(options.paidReceipts.key.secret, options.siteKeys.secret);
+  if (receiptKeyIsSiteKey)
+    console.error(
+      "fareseal: the paid receipt key equals the site key; paid receipts need a separate key (III.10); none written",
+    );
+  const receiptHooks =
+    flow && receiptKeyUsable && !receiptKeyIsSiteKey
+      ? options.paidReceipts
+      : undefined;
+  const receiptCounters: PaidReceiptCounters | undefined = receiptHooks
+    ? (receiptHooks.counters ?? newPaidReceiptCounters())
+    : undefined;
+  if (options.paidReceipts && !flow)
+    console.warn(
+      "fareseal: paidReceipts needs an arbiter (settle after serve); no paid receipt is written",
+    );
+  /**
+   * F6: write one paid receipt in waitUntil, after the settle answered.
+   * Never throws and never touches the response (point of no return).
+   */
+  const writeReceipt = (
+    c: Context,
+    f: {
+      identity: Identity | null;
+      status: number;
+      headers: Headers;
+      payer: string;
+      transaction: string;
+      via: "v1" | "v2" | "both" | undefined;
+    },
+  ): void => {
+    if (!receiptHooks || !receiptCounters || !x402) return;
+    try {
+      let requirement: Record<string, unknown> | undefined;
+      try {
+        requirement = x402.buildOffer(cfg, resourceOf(c)).requirement as
+          | Record<string, unknown>
+          | undefined;
+      } catch {
+        requirement = undefined;
+      }
+      const work = writePaidReceipt(receiptHooks, receiptCounters, {
+        identity: f.identity,
+        url: c.req.url,
+        method: c.req.method,
+        status: f.status,
+        headers: f.headers,
+        payer: f.payer,
+        transaction: f.transaction,
+        x402Version: f.via === "v2" ? 2 : 1,
+        requirement,
+        cfg,
+        digest: parseContentDigest(f.headers.get("content-digest")),
+        issuedAtMs:
+          options.nowS !== undefined ? options.nowS() * 1000 : Date.now(),
+      });
+      const w = waitUntilOf(c);
+      if (w) w(work);
+      else void work;
+    } catch (err) {
+      receiptCounters.failed += 1;
+      console.error("fareseal: paid receipt not started:", err);
+    }
+  };
   const errorOnly = (reason: string) =>
     ERROR_ONLY.has(reason) ||
     (flow !== undefined && ARBITER_ERROR_ONLY.has(reason));
@@ -1416,6 +1538,25 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
                         payer: r.plan.payer,
                         transaction: r.transaction,
                       };
+                      const settledPlan = r.plan;
+                      const settledTx = r.transaction;
+                      const who = vctx.identity;
+                      rb.afterOrigin = () => {
+                        try {
+                          const st = c.res.status;
+                          if (st >= 200 && st <= 299)
+                            writeReceipt(c, {
+                              identity: who,
+                              status: st,
+                              headers: c.res.headers,
+                              payer: settledPlan.payer,
+                              transaction: settledTx,
+                              via,
+                            });
+                        } catch {
+                          // past the point of no return: never withholds
+                        }
+                      };
                       return payment;
                     }
                     try {
@@ -1604,6 +1745,22 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
           connected: () => originalSignal?.aborted !== true,
           waitUntil: waitUntilOf(c),
           deadlineMs,
+          // F6 (Q5, one receipt per payment): this request's own `settled`,
+          // or an `already-settled` that moved the row (receipt_logged is
+          // present only on that call). Written even when the client left.
+          onSettled: (s) => {
+            const held = rb.held;
+            if (!held) return;
+            if (s.own || s.receiptLogged !== undefined)
+              writeReceipt(c, {
+                identity: decision.identity,
+                status: held.status,
+                headers: held.headers,
+                payer: plan.payer,
+                transaction: s.transaction,
+                via,
+              });
+          },
         },
         rb.phase,
       );
@@ -1639,7 +1796,10 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
       if (decision.reason === "paid") rb.phase.v = "released";
       await next();
       // From here nothing Fareseal does may withhold the response.
-      if (decision.reason === "paid") rb.stamp?.();
+      if (decision.reason === "paid") {
+        rb.stamp?.();
+        rb.afterOrigin?.();
+      }
       return;
     }
     if (decision.action === "offer")
@@ -1781,6 +1941,7 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
         // run it now (once), as main did. Never the offer, never an empty 200.
         await once();
         rb.stamp?.();
+        rb.afterOrigin?.();
         return;
       }
       const out = ruleB(c, rb);
