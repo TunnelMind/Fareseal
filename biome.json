@@ -25,7 +25,10 @@
   },
   "overrides": [
     {
-      "includes": ["packages/core/test/vectors/jcs.json"],
+      "includes": [
+        "packages/core/test/vectors/jcs.json",
+        "packages/core/test/vectors/request-binding.json"
+      ],
       "formatter": { "enabled": false }
     }
   ],

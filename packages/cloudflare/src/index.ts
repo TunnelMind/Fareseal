@@ -54,6 +54,7 @@ import {
 } from "@tunnelmindai/fareseal-core";
 import {
   fareseal,
+  makeArbiterClient,
   type X402Adapter,
   type X402VerifyResult,
 } from "@tunnelmindai/fareseal-hono";
@@ -141,7 +142,8 @@ const EXISTS_CAP = 1024;
 export interface PagesContext {
   request: Request;
   env: Record<string, unknown>;
-  next: () => Response | Promise<Response>;
+  /** Pages passes a Request on to the origin when one is given (spec 187: stripped headers). */
+  next: (input?: Request) => Response | Promise<Response>;
   waitUntil?: (promise: Promise<unknown>) => void;
 }
 export type PagesMiddleware = (context: PagesContext) => Promise<Response>;
@@ -164,6 +166,30 @@ export interface CloudflareFaresealOptions {
    * in which case they still never pass here (fail closed by absence).
    */
   settle?: { url: string };
+  /**
+   * Spec 187 settle after serve: the F0 arbiter's base URL (data-api
+   * `/v1/fareseal/arbiter`), bearer FARESEAL_SETTLE_TOKEN, carried by the
+   * same route as `settle`. When set it replaces `settle` for x402: GET is
+   * served first and settled after the handler's 2xx; every other method is
+   * settled first, through the same arbiter row. OFF unless set (opt-in by
+   * URL); an operator with no arbiter keeps today's settle-then-serve.
+   */
+  arbiter?: {
+    url: string;
+    /** Handler time cap, ms (default 10 000). */
+    handlerBudgetMs?: number;
+    /** Per-response hold cap, bytes (default 8 MiB, at most 32 MiB). */
+    maxResponseBytes?: number;
+    /**
+     * Required. The operator states that this Pages project's runtime aborts
+     * `request.signal` when the client disconnects: a compatibility date of
+     * 2026-11-17 or later, or the `enable_request_signal` compatibility flag
+     * (and not `disable_request_signal`). Without it arbiter mode refuses to
+     * start (ConfigError: a payment header gets 503), because a signal that
+     * never fires would mark `served` for a client that is gone (spec 187 F4).
+     */
+    requestSignal: "fires-on-disconnect";
+  };
   /** Periodic signed traffic snapshots (requires FARESEAL_SITE_KEY). */
   snapshots?: { url: string; intervalMs?: number };
   /**
@@ -191,7 +217,9 @@ export interface CloudflareFaresealOptions {
 }
 
 interface State {
-  app: Hono<{ Bindings: { NEXT: () => Response | Promise<Response> } }>;
+  app: Hono<{
+    Bindings: { NEXT: (req?: Request) => Response | Promise<Response> };
+  }>;
   cfg: FaresealConfig;
   siteKeys: SiteKeyPair | null;
   sitePub: string | null;
@@ -773,6 +801,16 @@ export function createPagesMiddleware(
     const cfg = parseConfig(toml);
     const seed = readEnv(env, "SITE_KEY");
     const settleToken = readEnv(env, "SETTLE_TOKEN");
+    // Fable M3 / Opus L4 on #25: fail closed on a runtime whose request
+    // signal may never fire (see the option's comment).
+    if (
+      opts.arbiter &&
+      (opts.arbiter as { requestSignal?: unknown }).requestSignal !==
+        "fires-on-disconnect"
+    )
+      throw new ConfigError(
+        'arbiter.requestSignal must be "fires-on-disconnect": set the Pages compatibility date to 2026-11-17 or later, or the enable_request_signal compatibility flag',
+      );
     const envMarker = faresealEnvMarker(env);
 
     let siteKeys: SiteKeyPair | null = null;
@@ -788,7 +826,8 @@ export function createPagesMiddleware(
 
     // Anything that would POST needs a route; resolve (or throw) BEFORE wiring it.
     // Snapshots post only when reporting does, so they add no case here.
-    const needsFetch = reporting || opts.settle !== undefined;
+    const needsFetch =
+      reporting || opts.settle !== undefined || opts.arbiter !== undefined;
     const raw = resolveRoutedFetch(opts, env, needsFetch);
     const routedFetch = raw === null ? null : tagged(raw, envMarker);
     const exists = opts.exists === "assets" ? makeAssetsExists(env) : null;
@@ -819,10 +858,12 @@ export function createPagesMiddleware(
           })
         : undefined;
 
-    const settling = Boolean(opts.settle && settleToken !== "");
+    const settling = Boolean(
+      (opts.settle || opts.arbiter) && settleToken !== "",
+    );
     const app = new Hono<{
       Bindings: {
-        NEXT: () => Response | Promise<Response>;
+        NEXT: (req?: Request) => Response | Promise<Response>;
         WAIT_UNTIL?: ((p: Promise<unknown>) => void) | null;
       };
     }>();
@@ -831,32 +872,62 @@ export function createPagesMiddleware(
         config: cfg,
         // Cloudflare's edge sets this header; clients cannot forge it on Workers.
         clientIp: (c) => c.req.header("cf-connecting-ip"),
-        ...(opts.settle && routedFetch
+        ...(opts.arbiter && routedFetch
           ? {
               x402: {
                 buildOffer,
-                verifyProof: makeSettlingVerify(
-                  routedFetch,
-                  opts.settle.url,
-                  settleToken,
-                ),
-                // Passes only on a settled payment (an empty token fails
-                // closed), so mainnet is allowed.
+                // Not called in arbiter mode (the paid flow checks locally
+                // with verifyLocal, then the arbiter); kept for the type.
+                verifyProof,
+                // Passes only on an arbiter `settled` (an empty token fails
+                // closed: every call is refused, so every payment is in doubt).
                 settles: true,
-                // Read only under [toll.x402] v2_test_mode (base-sepolia
-                // only): a v2 payment reaches the settle route as the v1
-                // X-PAYMENT value with the same signed authorization.
                 v2: x402v2,
               },
+              arbiter: {
+                client: makeArbiterClient({
+                  url: opts.arbiter.url,
+                  token: settleToken,
+                  fetch: routedFetch,
+                }),
+                verifyLocal: verifyProof,
+                requestSignal: "fires-on-disconnect",
+                ...(opts.arbiter.handlerBudgetMs !== undefined
+                  ? { handlerBudgetMs: opts.arbiter.handlerBudgetMs }
+                  : {}),
+                ...(opts.arbiter.maxResponseBytes !== undefined
+                  ? { maxResponseBytes: opts.arbiter.maxResponseBytes }
+                  : {}),
+              },
             }
-          : {}),
+          : opts.settle && routedFetch
+            ? {
+                x402: {
+                  buildOffer,
+                  verifyProof: makeSettlingVerify(
+                    routedFetch,
+                    opts.settle.url,
+                    settleToken,
+                  ),
+                  // Passes only on a settled payment (an empty token fails
+                  // closed), so mainnet is allowed.
+                  settles: true,
+                  // Read only under [toll.x402] v2_test_mode (base-sepolia
+                  // only): a v2 payment reaches the settle route as the v1
+                  // X-PAYMENT value with the same signed authorization.
+                  v2: x402v2,
+                },
+              }
+            : {}),
         ...(maze ? { maze } : {}),
         ...(siteKeys ? { siteKeys } : {}),
         ...(reporter ? { reporter } : {}),
         ...(exists ? { exists } : {}),
       }),
     );
-    app.all("*", (c) => c.env.NEXT());
+    // The origin gets the request as Fareseal left it (Fareseal-Claim, and on
+    // a paid GET Range/If-Range, stripped: spec 187 E3, 7.3).
+    app.all("*", (c) => c.env.NEXT(c.req.raw));
     return {
       app,
       cfg,
@@ -915,6 +986,15 @@ export function createPagesMiddleware(
   }
 
   return async (context) => {
+    // Context.next runs at most once (a second call is a platform error).
+    let nextCalled = false;
+    let resp: Response | undefined;
+    const originNext = (req?: Request) => {
+      nextCalled = true;
+      return context.next(
+        req !== undefined && req !== context.request ? req : undefined,
+      );
+    };
     try {
       const toml =
         typeof opts.config === "string"
@@ -958,8 +1038,8 @@ export function createPagesMiddleware(
         }
         s = await building.p;
       }
-      const resp = await s.app.fetch(context.request, {
-        NEXT: () => context.next(),
+      resp = await s.app.fetch(context.request, {
+        NEXT: originNext,
         // null (not undefined) tells the hono layer a receipt here would be
         // lost, so it counts the drop instead of queuing into a frozen isolate.
         WAIT_UNTIL:
@@ -1016,10 +1096,50 @@ export function createPagesMiddleware(
       // [toll.x402] network) is an operator error, not a runtime one: it must
       // surface (a red suite, a failed request), never serve the site
       // untolled in silence.
+      // Spec 187 Rule B / constitution II.6-II.7: with no state, free paths
+      // cannot be recognised, so a payment header gets 503, never the origin,
+      // except /robots.txt, which needs no state and always passes.
+      const req = context.request;
+      let path = "";
+      try {
+        path = new URL(req.url).pathname;
+      } catch {
+        path = "";
+      }
+      const paid =
+        req.headers.has("x-payment") || req.headers.has("payment-signature");
+      if (nextCalled) {
+        // The origin already answered: never call it twice.
+        if (resp !== undefined) return resp;
+        throw err;
+      }
+      // II.7 as amended: /robots.txt needs no state, so no ConfigError or
+      // binding error can block it.
+      // Fareseal-Claim never reaches the origin (E3, Fable N1; L3 on #25).
+      const stripped = () => {
+        if (!req.headers.has("fareseal-claim")) return originNext();
+        const headers = new Headers(req.headers);
+        headers.delete("fareseal-claim");
+        return originNext(new Request(req, { headers }));
+      };
+      if (path === "/robots.txt") {
+        console.error("fareseal middleware failed; /robots.txt passes:", err);
+        return stripped();
+      }
+      if (paid) {
+        console.error(
+          "fareseal middleware failed closed (payment header):",
+          err,
+        );
+        return new Response("Service Unavailable", {
+          status: 503,
+          headers: { "cache-control": "no-store", "retry-after": "30" },
+        });
+      }
       if (err instanceof FaresealBindingMissingError) throw err;
       if (err instanceof ConfigError) throw err;
       console.error("fareseal middleware failed open:", err);
-      return context.next();
+      return stripped();
     }
   };
 }
