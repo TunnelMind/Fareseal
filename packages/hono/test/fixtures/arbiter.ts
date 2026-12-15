@@ -111,9 +111,18 @@ export class FakeArbiter {
     return { status: "ok", data };
   }
 
+  /**
+   * The answers of data-api's routes (api/lib/fareseal/arbiter.js at
+   * 904422f), in the same order (Opus L1 / Fable L4 on #25): verify, settle
+   * and lookup never check the binding; `served` tries its compare-and-set
+   * (which carries the match) first, then answers a mismatch before any
+   * state; the take answers a mismatch first, then a non-GET, then the slot.
+   * The call that moves a row into `settled` carries receipt_logged.
+   */
   private model(op: ArbiterOp, b: Record<string, unknown>): ArbiterReply {
     const key = keyOfPayment(String(b.payment));
     const row = this.rows.get(key);
+    let moved = false;
     if (
       row?.lands &&
       row.state === "unknown" &&
@@ -121,12 +130,14 @@ export class FakeArbiter {
     ) {
       row.state = "settled";
       row.lands = false;
+      moved = true;
     }
+    const logged = moved ? { receipt_logged: this.receiptLogged } : {};
     switch (op) {
       case "verify":
         if (!row) return this.ok({ answer: "valid" });
-        if (!this.matches(row, b)) return { status: "conflict" };
-        if (row.state === "in_flight") return this.ok({ answer: "in_flight" });
+        if (row.state === "settled")
+          return this.ok({ answer: "settled", tx: row.tx, served: row.served });
         return this.ok({ answer: row.state });
       case "settle": {
         if (!row) {
@@ -147,43 +158,60 @@ export class FakeArbiter {
             receipt_logged: this.receiptLogged,
           });
         }
-        if (!this.matches(row, b)) return { status: "conflict" };
         if (row.state === "settled")
           return this.ok({
             answer: "already-settled",
             tx: row.tx,
             served: row.served,
+            ...logged,
           });
-        if (row.state === "in_flight") return this.ok({ answer: "in_flight" });
         return this.ok({ answer: row.state });
       }
       case "lookup":
         if (!row) return this.ok({ answer: "unused" });
         if (row.state === "settled")
-          return this.ok({ answer: "settled", tx: row.tx });
+          return this.ok({
+            answer: "settled",
+            tx: row.tx,
+            served: row.served,
+            ...logged,
+          });
         if (row.state === "in_flight")
           return this.ok({ answer: "unknown", state: "in_flight" });
         return this.ok({ answer: row.state });
       case "served":
-        if (row?.state !== "settled") return this.ok({ answer: "not-settled" });
-        if (!this.matches(row, b)) return { status: "conflict" };
-        if (row.served) return this.ok({ answer: "already-served" });
-        row.served = true;
-        return this.ok({ answer: "served" });
+        if (row?.state === "settled" && this.matches(row, b) && !row.served) {
+          row.served = true;
+          return this.ok({ answer: "served", tx: row.tx });
+        }
+        if (row && !this.matches(row, b)) return { status: "conflict" };
+        if (row?.state === "settled")
+          return this.ok({ answer: "already-served" });
+        return this.ok({ answer: "not-settled" });
       case "retry-slot": {
         if (b.action === "take") {
+          if (row && !this.matches(row, b)) return { status: "conflict" };
+          if (b.method !== "GET")
+            return this.ok({
+              answer:
+                row?.state === "settled" ? "retry-not-served" : "not-settled",
+            });
+          if (
+            row?.state === "settled" &&
+            !row.served &&
+            row.kept < 3 &&
+            row.slots.size === 0
+          ) {
+            this.seq += 1;
+            const slot = this.seq.toString(16).padStart(32, "0");
+            row.slots.add(slot);
+            return this.ok({ answer: "taken", slot });
+          }
           if (row?.state !== "settled")
             return this.ok({ answer: "not-settled" });
-          if (!this.matches(row, b)) return { status: "conflict" };
           if (row.served) return this.ok({ answer: "already-served" });
-          if (b.method !== "GET")
-            return this.ok({ answer: "retry-not-served" });
           if (row.kept >= 3) return this.ok({ answer: "retry-limit" });
-          if (row.slots.size > 0) return this.ok({ answer: "busy" });
-          this.seq += 1;
-          const slot = this.seq.toString(16).padStart(32, "0");
-          row.slots.add(slot);
-          return this.ok({ answer: "taken", slot });
+          return this.ok({ answer: "busy" });
         }
         if (!row?.slots.has(String(b.slot)))
           return this.ok({ answer: "no-slot" });

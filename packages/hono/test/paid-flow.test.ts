@@ -6,13 +6,16 @@ import { buildOffer, verifyProof } from "@tunnelmindai/fareseal-adapter-x402";
 import {
   decide,
   generateSecretKey,
+  OfferLedger,
   parseConfig,
   publicKeyOf,
   type Receipt,
   ReceiptReporter,
+  requestBinding,
+  requestBindingInputOf,
 } from "@tunnelmindai/fareseal-core";
 import { Hono } from "hono";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   makeAuth,
   PAY_TO,
@@ -26,6 +29,7 @@ import {
   signedRequest,
 } from "../../core/test/fixtures/wba.js";
 import { fareseal } from "../src/index.js";
+import { PaidFlow } from "../src/paid-flow.js";
 import { FakeArbiter } from "./fixtures/arbiter.js";
 
 const CFG = `
@@ -71,7 +75,11 @@ async function setup() {
       fetchDirectory: dirWith(bot.jwk),
       nowS: () => NOW,
       x402: { buildOffer, verifyProof, settles: true },
-      arbiter: { client: arb.client, verifyLocal: verifyProof },
+      arbiter: {
+        client: arb.client,
+        verifyLocal: verifyProof,
+        requestSignal: "fires-on-disconnect",
+      },
     }),
   );
   app.all("*", () => new Response("paid content"));
@@ -117,7 +125,11 @@ describe("spec 187 F1: PASS_PAID only after a settled answer", () => {
       fareseal({
         config: CFG,
         x402: { buildOffer, verifyProof, settles: true },
-        arbiter: { client: arb.client, verifyLocal: verifyProof },
+        arbiter: {
+          client: arb.client,
+          verifyLocal: verifyProof,
+          requestSignal: "fires-on-disconnect",
+        },
         nowS: () => NOW,
       }),
     );
@@ -189,7 +201,11 @@ describe("spec 187 E5: retry with a fresh Web Bot Auth signature", () => {
         fetchDirectory: dirWith(bot.jwk),
         nowS: () => now,
         x402: { buildOffer, verifyProof, settles: true },
-        arbiter: { client: arb.client, verifyLocal: verifyProof },
+        arbiter: {
+          client: arb.client,
+          verifyLocal: verifyProof,
+          requestSignal: "fires-on-disconnect",
+        },
       }),
     );
     let runs = 0;
@@ -238,5 +254,388 @@ describe("spec 187 E5: retry with a fresh Web Bot Auth signature", () => {
     const ok = await send(fresh, p);
     expect(ok.status).toBe(200);
     expect(runs).toBe(2);
+  });
+});
+
+// --- Fix round 1 (Opus + Fable on #25) ------------------------------------
+
+class ThrowingReporter extends ReceiptReporter {
+  override noteDropped(): void {
+    throw new Error("injected fault after the settle");
+  }
+}
+
+/** The Opus probe's setup: a verified agent, report on, WAIT_UNTIL null. */
+async function probe(mode: "settling" | "arbiter") {
+  const bot = await makeAgent();
+  const secret = generateSecretKey();
+  const reporter = new ThrowingReporter({
+    url: "https://log.test/ingest",
+    autoFlush: false,
+    fetchFn: (async () => new Response("", { status: 200 })) as typeof fetch,
+  });
+  let settles = 0;
+  const arb = new FakeArbiter();
+  const app = new Hono();
+  app.use(
+    fareseal({
+      config: CFG,
+      siteKeys: { secret, pub: await publicKeyOf(secret) },
+      reporter,
+      fetchDirectory: dirWith(bot.jwk),
+      nowS: () => NOW,
+      x402:
+        mode === "settling"
+          ? {
+              buildOffer,
+              settles: true,
+              verifyProof: (p, cfg) => {
+                settles += 1;
+                return {
+                  ...verifyProof(p, cfg, { nowS: NOW }),
+                  transaction: `0x${"cd".repeat(32)}`,
+                };
+              },
+            }
+          : { buildOffer, verifyProof, settles: true },
+      ...(mode === "arbiter"
+        ? {
+            arbiter: {
+              client: arb.client,
+              verifyLocal: verifyProof,
+              requestSignal: "fires-on-disconnect" as const,
+            },
+          }
+        : {}),
+    }),
+  );
+  let originRuns = 0;
+  app.all("*", () => {
+    originRuns += 1;
+    return new Response("paid content");
+  });
+  const wba = await signedRequest(bot, { expires: NOW + 300 });
+  const send = (method: string) =>
+    app.request(
+      "http://example.com/article",
+      {
+        method,
+        headers: {
+          "user-agent": "curl/8.7.1",
+          accept: "*/*",
+          signature: wba.signature,
+          "signature-input": wba.signatureInput,
+          "signature-agent": wba.signatureAgent,
+          "x-payment": pay(),
+        },
+      },
+      { WAIT_UNTIL: null },
+    );
+  return {
+    send,
+    arb,
+    settles: () => settles,
+    originRuns: () => originRuns,
+  };
+}
+
+describe("spec 187 H1 regressions (the Opus probes P1, P2)", () => {
+  it("P1: no arbiter, a settling verifier, a Fareseal throw after the settle: the origin, once, never the offer", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const h = await probe("settling");
+    const r = await h.send("GET");
+    expect(r.status).toBe(200);
+    expect(await r.text()).toBe("paid content");
+    expect(h.settles()).toBe(1);
+    expect(h.originRuns()).toBe(1);
+    expect(r.headers.get("x-payment-response")).not.toBeNull();
+    err.mockRestore();
+  });
+
+  it("P2: arbiter POST settled and marked served, a Fareseal throw before next(): the origin, once, never an empty 200", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const h = await probe("arbiter");
+    const r = await h.send("POST");
+    expect(r.status).toBe(200);
+    expect(await r.text()).toBe("paid content");
+    expect(h.arb.ops("settle")).toHaveLength(1);
+    expect([...h.arb.rows.values()][0]?.served).toBe(true);
+    expect(h.originRuns()).toBe(1);
+    expect(r.headers.get("x-payment-response")).not.toBeNull();
+    err.mockRestore();
+  });
+});
+
+describe("spec 187 M1 regression (the Opus probe P3): arbiter-mode refusals never feed the maze", () => {
+  it("six payer-cooldown answers marked noOffer stay offers; without the mark they reach the consequence", async () => {
+    const cfg = parseConfig(
+      CFG.replace("[toll]", "[maze]\nenabled = true\n[toll]"),
+    );
+    const bot = await makeAgent();
+    const run = async (noOffer: boolean) => {
+      const ledger = new OfferLedger(1000);
+      const out: string[] = [];
+      for (let i = 0; i < 6; i++) {
+        const wba = await signedRequest(bot, { expires: NOW + 300 });
+        const d = await decide(
+          {
+            path: "/article",
+            authority: "example.com",
+            method: "GET",
+            userAgent: "curl/8.7.1",
+            accept: "*/*",
+            hasCookies: false,
+            payment: "p",
+            signature: wba.signature,
+            signatureInput: wba.signatureInput,
+            signatureAgent: wba.signatureAgent,
+          },
+          cfg,
+          {
+            fetchDirectory: dirWith(bot.jwk),
+            nowS: NOW,
+            ledger,
+            verifyPayment: async () => ({
+              ok: false,
+              payer: null,
+              reason: "payer-cooldown",
+              ...(noOffer ? { noOffer: true } : {}),
+            }),
+          },
+        );
+        out.push(d.action);
+      }
+      return out;
+    };
+    expect(await run(true)).toEqual(Array(6).fill("offer"));
+    // Without an arbiter (R004 L-a) the same reason still counts.
+    expect(await run(false)).toContain("consequence");
+  });
+
+  it("the Hono binding marks payer-cooldown noOffer in arbiter mode: a verified agent is never mazed for waiting", async () => {
+    const bot = await makeAgent();
+    const arb = new FakeArbiter();
+    const app = new Hono();
+    app.use(
+      fareseal({
+        config: CFG.replace("[toll]", "[maze]\nenabled = true\n[toll]"),
+        fetchDirectory: dirWith(bot.jwk),
+        nowS: () => NOW,
+        maze: async () => ({ status: 200, body: "decoy", headers: {} }),
+        x402: { buildOffer, verifyProof, settles: true },
+        arbiter: {
+          client: arb.client,
+          verifyLocal: verifyProof,
+          requestSignal: "fires-on-disconnect",
+        },
+      }),
+    );
+    app.all("*", () => new Response("paid content"));
+    // Three payer faults: the payer is cooling down.
+    const send = async () => {
+      const wba = await signedRequest(bot, { expires: NOW + 300 });
+      return app.request("http://example.com/article", {
+        headers: {
+          "user-agent": "curl/8.7.1",
+          accept: "*/*",
+          signature: wba.signature,
+          "signature-input": wba.signatureInput,
+          "signature-agent": wba.signatureAgent,
+          "x-payment": pay(),
+        },
+      });
+    };
+    for (let i = 0; i < 3; i++) {
+      arb.queue("verify", {
+        status: "ok",
+        data: { answer: "invalid", reason: "insufficient_funds" },
+      });
+      await send();
+    }
+    const statuses: number[] = [];
+    for (let i = 0; i < 8; i++) statuses.push((await send()).status);
+    expect(statuses.every((s) => s === 402)).toBe(true);
+  });
+});
+
+describe("spec 187 F1(k) (unit): another request's already-settled leaves this isolate's memory alone", () => {
+  it("payerFails and seenPayments are unchanged by an already-settled answer", async () => {
+    const arb = new FakeArbiter();
+    const flow = new PaidFlow({ client: arb.client, verifyLocal: verifyProof });
+    const cfg = parseConfig(CFG);
+    const p = pay();
+    const url = "http://example.com/article";
+    const input = {
+      xPayment: p,
+      method: "GET",
+      url,
+      identity: { kind: "anonymous-agent", via: [] } as never,
+      claimToken: undefined,
+      clientIp: "198.51.100.1",
+      upgrade: false,
+      nowS: NOW,
+    };
+    const phase = { v: "fresh" as const } as { v: "fresh" };
+    const c = await flow.check(input, cfg, phase as never);
+    if (c.kind !== "serve") throw new Error(`expected serve, got ${c.kind}`);
+    // Another isolate's settle lands first.
+    arb.seed(p, {
+      state: "settled",
+      binding: String(arb.ops("verify")[0]?.body.request_binding),
+    });
+    const before = flow._sizes();
+    const f = await flow.finish(
+      c.plan,
+      {
+        status: 200,
+        error: false,
+        headers: new Headers(),
+        body: new Response("paid content").body,
+      },
+      {
+        connected: () => true,
+        waitUntil: undefined,
+        deadlineMs: Date.now() + 5000,
+      },
+      phase as never,
+    );
+    expect(arb.ops("settle").at(-1)?.body).toBeDefined();
+    expect(f.kind).toBe("release");
+    const after = flow._sizes();
+    expect(after.seen).toBe(before.seen);
+    expect(after.payerFails).toBe(before.payerFails);
+  });
+});
+
+describe("spec 187 E3 M1, second direction: a null-bound row and a retry that verifies as K", () => {
+  it("is served once; the row stays bound as it was", async () => {
+    const bot = await makeAgent();
+    const arb = new FakeArbiter();
+    const app = new Hono();
+    app.use(
+      fareseal({
+        config: CFG,
+        fetchDirectory: dirWith(bot.jwk),
+        nowS: () => NOW,
+        x402: { buildOffer, verifyProof, settles: true },
+        arbiter: {
+          client: arb.client,
+          verifyLocal: verifyProof,
+          requestSignal: "fires-on-disconnect",
+        },
+      }),
+    );
+    let runs = 0;
+    app.all("*", () => {
+      runs += 1;
+      return new Response("paid content");
+    });
+    const p = pay();
+    arb.seed(p, {
+      state: "settled",
+      binding: String(
+        await requestBinding(
+          requestBindingInputOf("http://example.com/article", "GET"),
+        ),
+      ),
+      thumb: null,
+    });
+    const wba = await signedRequest(bot, { expires: NOW + 300 });
+    const send = () =>
+      app.request("http://example.com/article", {
+        headers: {
+          "user-agent": "curl/8.7.1",
+          accept: "*/*",
+          signature: wba.signature,
+          "signature-input": wba.signatureInput,
+          "signature-agent": wba.signatureAgent,
+          "x-payment": p,
+        },
+      });
+    expect((await send()).status).toBe(200);
+    expect(arb.ops("served").at(-1)?.body.agent_thumbprint).toBe(bot.keyid);
+    const again = await send();
+    expect(again.status).toBe(402);
+    expect(runs).toBe(1);
+    expect([...arb.rows.values()][0]?.thumb).toBeNull();
+  });
+});
+
+describe("spec 187 Opus L3 on #25: a verified key is its own throttle client", () => {
+  it("another client's mismatches behind the same IP do not throttle a verified key", async () => {
+    const bot = await makeAgent();
+    const arb = new FakeArbiter();
+    const app = new Hono();
+    app.use(
+      fareseal({
+        config: CFG,
+        fetchDirectory: dirWith(bot.jwk),
+        nowS: () => NOW,
+        clientIp: () => "198.51.100.7",
+        x402: { buildOffer, verifyProof, settles: true },
+        arbiter: {
+          client: arb.client,
+          verifyLocal: verifyProof,
+          requestSignal: "fires-on-disconnect",
+        },
+      }),
+    );
+    app.all("*", () => new Response("paid content"));
+    const anon = (x: string) =>
+      app.request("http://example.com/article", {
+        headers: { "user-agent": "curl/8.7.1", accept: "*/*", "x-payment": x },
+      });
+    for (let i = 0; i < 10; i++) {
+      arb.queue("verify", { status: "conflict" });
+      await anon(pay());
+    }
+    expect(
+      ((await (await anon(pay())).json()) as { error: string }).error,
+    ).toMatch(/settlement is busy/);
+    const wba = await signedRequest(bot, { expires: NOW + 300 });
+    const r = await app.request("http://example.com/article", {
+      headers: {
+        "user-agent": "curl/8.7.1",
+        accept: "*/*",
+        signature: wba.signature,
+        "signature-input": wba.signatureInput,
+        "signature-agent": wba.signatureAgent,
+        "x-payment": pay(),
+      },
+    });
+    expect(r.status).toBe(200);
+  });
+});
+
+describe("spec 187 F1(i): a throw in recordPaid after the release (verified agent)", () => {
+  it("the body is still released and the fault is counted", async () => {
+    const spy = vi
+      .spyOn(OfferLedger.prototype, "recordPaid")
+      .mockImplementation(() => {
+        throw new Error("injected recordPaid fault");
+      });
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { send } = await setup();
+    const r = await send(pay());
+    expect(r.status).toBe(200);
+    expect(await r.text()).toBe("paid content");
+    expect(spy).toHaveBeenCalled();
+    spy.mockRestore();
+    err.mockRestore();
+  });
+});
+
+describe("spec 187 Fable M3 / Opus L4 on #25: the request signal", () => {
+  it("arbiter mode without requestSignal refuses to start", () => {
+    expect(() =>
+      fareseal({
+        config: CFG,
+        x402: { buildOffer, verifyProof, settles: true },
+        arbiter: {
+          client: new FakeArbiter().client,
+          verifyLocal: verifyProof,
+        } as never,
+      }),
+    ).toThrow(/requestSignal/);
   });
 });

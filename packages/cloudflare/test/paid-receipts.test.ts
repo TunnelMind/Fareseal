@@ -40,7 +40,10 @@ async function run(receiptSeed: Uint8Array, siteSeed: Uint8Array) {
   const counters = newPaidReceiptCounters();
   const mw = createPagesMiddleware({
     config: toml(),
-    arbiter: { url: "https://data.example/v1/fareseal/arbiter" },
+    arbiter: {
+      url: "https://data.example/v1/fareseal/arbiter",
+      requestSignal: "fires-on-disconnect",
+    },
     fetch: (url, init) =>
       url.startsWith("https://data.example")
         ? arb.fetch(url, init)

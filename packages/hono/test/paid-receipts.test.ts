@@ -109,7 +109,11 @@ async function setup(
       fetchDirectory: dirWith(bot.jwk),
       nowS: () => NOW,
       x402: { buildOffer, verifyProof, settles: true },
-      arbiter: { client: arb.client, verifyLocal: verifyProof },
+      arbiter: {
+        client: arb.client,
+        verifyLocal: verifyProof,
+        requestSignal: "fires-on-disconnect",
+      },
       ...(hooksOn ? { paidReceipts: hooks } : {}),
     }),
   );

@@ -181,6 +181,15 @@ export interface CloudflareFaresealOptions {
     handlerBudgetMs?: number;
     /** Per-response hold cap, bytes (default 8 MiB, at most 32 MiB). */
     maxResponseBytes?: number;
+    /**
+     * Required. The operator states that this Pages project's runtime aborts
+     * `request.signal` when the client disconnects: a compatibility date of
+     * 2026-11-17 or later, or the `enable_request_signal` compatibility flag
+     * (and not `disable_request_signal`). Without it arbiter mode refuses to
+     * start (ConfigError: a payment header gets 503), because a signal that
+     * never fires would mark `served` for a client that is gone (spec 187 F4).
+     */
+    requestSignal: "fires-on-disconnect";
   };
   /**
    * Spec 187 F6: paid-request receipts (default off), with `arbiter` only.
@@ -801,6 +810,16 @@ export function createPagesMiddleware(
     const cfg = parseConfig(toml);
     const seed = readEnv(env, "SITE_KEY");
     const settleToken = readEnv(env, "SETTLE_TOKEN");
+    // Fable M3 / Opus L4 on #25: fail closed on a runtime whose request
+    // signal may never fire (see the option's comment).
+    if (
+      opts.arbiter &&
+      (opts.arbiter as { requestSignal?: unknown }).requestSignal !==
+        "fires-on-disconnect"
+    )
+      throw new ConfigError(
+        'arbiter.requestSignal must be "fires-on-disconnect": set the Pages compatibility date to 2026-11-17 or later, or the enable_request_signal compatibility flag',
+      );
     const envMarker = faresealEnvMarker(env);
 
     let siteKeys: SiteKeyPair | null = null;
@@ -900,6 +919,7 @@ export function createPagesMiddleware(
                   fetch: routedFetch,
                 }),
                 verifyLocal: verifyProof,
+                requestSignal: "fires-on-disconnect",
                 ...(opts.arbiter.handlerBudgetMs !== undefined
                   ? { handlerBudgetMs: opts.arbiter.handlerBudgetMs }
                   : {}),
@@ -1125,9 +1145,16 @@ export function createPagesMiddleware(
       }
       // II.7 as amended: /robots.txt needs no state, so no ConfigError or
       // binding error can block it.
+      // Fareseal-Claim never reaches the origin (E3, Fable N1; L3 on #25).
+      const stripped = () => {
+        if (!req.headers.has("fareseal-claim")) return originNext();
+        const headers = new Headers(req.headers);
+        headers.delete("fareseal-claim");
+        return originNext(new Request(req, { headers }));
+      };
       if (path === "/robots.txt") {
         console.error("fareseal middleware failed; /robots.txt passes:", err);
-        return originNext();
+        return stripped();
       }
       if (paid) {
         console.error(
@@ -1142,14 +1169,7 @@ export function createPagesMiddleware(
       if (err instanceof FaresealBindingMissingError) throw err;
       if (err instanceof ConfigError) throw err;
       console.error("fareseal middleware failed open:", err);
-      // Fareseal-Claim never reaches the origin (E3, Fable N1).
-      return req.headers.has("fareseal-claim")
-        ? (() => {
-            const headers = new Headers(req.headers);
-            headers.delete("fareseal-claim");
-            return originNext(new Request(req, { headers }));
-          })()
-        : originNext();
+      return stripped();
     }
   };
 }

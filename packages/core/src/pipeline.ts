@@ -136,6 +136,14 @@ export interface VerifyPaymentResult {
    * decide() then records nothing paid; the binding does, after the settle.
    */
   deferred?: boolean;
+  /**
+   * Spec 187 arbiter mode: the binding answers this refusal error-only (it
+   * never invited a new payment), so decide() treats it as a no-offer fault:
+   * no consequence check, no ledger offer (II.5). Used for `payer-cooldown`
+   * and `settle-throttled`, which stay offer-counting without an arbiter
+   * (R004 L-a).
+   */
+  noOffer?: boolean;
 }
 
 /**
@@ -481,7 +489,7 @@ export async function decide(
     }
     // FR-006: our fault (or maybe paid), so the offer again - no consequence
     // check, no ledger.
-    if (isNoOfferFault(paid.reason))
+    if (paid.noOffer === true || isNoOfferFault(paid.reason))
       return { action: "offer", identity, body: buildOfferBody(cfg) };
     if (paid.reason === "not-yet-valid-held") {
       // Anonymous traffic is never ledgered, here or at step 8 (spec sec 8).

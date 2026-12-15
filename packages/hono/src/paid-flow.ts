@@ -22,7 +22,10 @@ import {
   thumbprintOfKey,
 } from "@tunnelmindai/fareseal-core";
 import type { ArbiterClient, ArbiterReply } from "./arbiter.js";
-import { ARBITER_SETTLE_TIMEOUT_MS } from "./arbiter.js";
+import {
+  ARBITER_CALL_TIMEOUT_MS,
+  ARBITER_SETTLE_TIMEOUT_MS,
+} from "./arbiter.js";
 
 /** Local x402 check: @tunnelmindai/fareseal-adapter-x402's verifyProof. */
 export type LocalVerify = (
@@ -58,15 +61,21 @@ export const UNCHARGED_PER_PAYMENT = 3;
 export const UNCHARGED_PER_PAYER = 20;
 export const UNCHARGED_WINDOW_MS = 600_000;
 /**
- * E3 L1: request-mismatch answers per CLIENT (IP, and the verified key when
- * there is one), never per payer: a per-payer limit would let an observer lock
- * the paying agent out. 10 per 10 min per isolate is a judgment, NOT MEASURED;
- * every 409 counts (the arbiter's two 409s are not told apart here).
+ * E3 L1: request-mismatch answers per CLIENT, never per payer: a per-payer
+ * limit would let an observer lock the paying agent out. A verified key is
+ * the client when there is one (Opus L3 on #25: a shared egress IP must not
+ * throttle it), else the IP, else one isolate-wide anonymous key (Fable L5).
+ * 10 per 10 min per isolate is a judgment, NOT MEASURED; every 409 counts
+ * (the arbiter's two 409s are not told apart here).
  */
 export const MISMATCH_LIMIT = 10;
 export const MISMATCH_WINDOW_MS = 600_000;
-/** The slot lease covers the handler budget plus the time to release (E5). */
-export const RELEASE_MARGIN_MS = 30_000;
+/**
+ * The slot lease covers the handler budget plus the worst case of the calls
+ * after it (Opus L2 on #25): `served`, then the slot's `return`, each up to
+ * ARBITER_CALL_TIMEOUT_MS, plus 10 s of slack. 50 s with today's timeouts.
+ */
+export const RELEASE_MARGIN_MS = 2 * ARBITER_CALL_TIMEOUT_MS + 10_000;
 // Damping, as the Cloudflare binding's settle-then-serve (ADR-004).
 const DAMP_CAP = 512;
 const PAYER_FAIL_LIMIT = 3;
@@ -433,10 +442,11 @@ export class PaidFlow {
           : null,
       claim_hash: claim,
     };
-    const clients = [
-      ...(input.clientIp ? [`ip:${input.clientIp}`] : []),
-      ...(wire.agent_thumbprint ? [`key:${wire.agent_thumbprint}`] : []),
-    ];
+    const clients = wire.agent_thumbprint
+      ? [`key:${wire.agent_thumbprint}`]
+      : input.clientIp
+        ? [`ip:${input.clientIp}`]
+        : ["anonymous"];
     let released = false;
     const plan: Plan = {
       mode: "fresh",
@@ -458,6 +468,19 @@ export class PaidFlow {
     if (seen === "already-settled") entered = "seen";
     else if (seen !== undefined) return refuse(seen);
     else if (this.unconfirmedNow(key)) entered = "memory";
+    // F4: entered from memory, go straight to the lookup, before the
+    // reservation (Fable L5 on #25): a rebuilt header must not hold payer-
+    // keyed state before a binding-checked call has answered. The retry
+    // slot (arbiter-side) serialises retries instead, and the retry path
+    // makes no settle call, so neither the cooldown nor the settle bucket
+    // (which protect the settle) applies to it.
+    if (entered === "seen" || entered === "memory") {
+      const r = await this.retryPath(plan, entered, phase);
+      if (r !== "fresh") return r;
+      phase.v = "fresh"; // memory-entered and the lookup said unused (F2)
+      entered = null;
+    }
+
     const now = Date.now();
     const pending = this.inflight.get(key);
     if (pending !== undefined && now - pending < this.reservationTtlMs)
@@ -478,8 +501,9 @@ export class PaidFlow {
     if (this.bucket.tokens < 1) return refuse("settle-throttled");
     this.bucket.tokens -= 1;
 
-    // The reservation (F1 step 4; also held on the retry path, F4 "take the
-    // nonce reservation"): in the same synchronous run as the checks above.
+    // The reservation (F1 step 4): in the same synchronous run as the checks
+    // above. A row F0 verify then reports gives it back before the retry
+    // path (Fable L5 on #25): there the arbiter's retry slot is the lock.
     for (const p of this.payerInflight.keys()) this.liveReservations(p, now);
     for (const [k, at] of this.inflight)
       if (now - at >= this.reservationTtlMs) this.inflight.delete(k);
@@ -505,14 +529,6 @@ export class PaidFlow {
       if (c.kind === "refuse") plan.release();
       return c;
     };
-
-    // F4: entered from memory, go straight to the lookup.
-    if (entered === "seen" || entered === "memory") {
-      const r = await this.retryPath(plan, entered, phase);
-      if (r !== "fresh") return done(r);
-      phase.v = "fresh"; // memory-entered and the lookup said unused (F2)
-      entered = null;
-    }
 
     // 3. F0 verify, row-aware (P-1). Never a local verifyProof only.
     const v = await this.client("verify", this.body(plan));
@@ -546,6 +562,9 @@ export class PaidFlow {
         return done(refuse("settle-unconfirmed")); // E2/E5: an unknown value
     }
     if (entered === "verify") {
+      // The row exists: the retry path, without this request's reservation
+      // (Fable L5 on #25; the arbiter's slot serialises retries).
+      plan.release();
       const r = await this.retryPath(plan, "verify", phase);
       return done(r === "fresh" ? refuse("settle-unconfirmed") : r);
     }
@@ -590,7 +609,14 @@ export class PaidFlow {
     plan.release();
     try {
       const cas = await this.client("served", this.body(plan));
-      if (answerOf(cas) !== "served") this.counters.afterSettleFaults += 1;
+      const a = answerOf(cas);
+      // Coordinator's L1 decision on #25 (7.3 table, E3): a definite loss
+      // withholds; only a throw or an unreadable answer still releases.
+      if (a === "already-served") {
+        phase.v = "retry-settled";
+        return refuse("already-served");
+      }
+      if (a !== "served") this.counters.afterSettleFaults += 1;
     } catch {
       this.counters.afterSettleFaults += 1;
     }
@@ -621,7 +647,6 @@ export class PaidFlow {
       case "settled": {
         const tx = l.data.tx;
         if (typeof tx === "string" && TX.test(tx)) plan.transaction = tx;
-        phase.v = "retry-settled";
         return this.retrySettled(plan, phase);
       }
       case "burned":
@@ -651,7 +676,9 @@ export class PaidFlow {
    * without a slot (Opus low 2).
    */
   private async retrySettled(plan: Plan, phase: { v: Phase }): Promise<Check> {
-    phase.v = "retry-settled";
+    // Fable L6 on #25: nothing says "settled" before a binding-checked call
+    // has answered, so a throw before the take answers is still in doubt.
+    phase.v = "doubt";
     const refuse = (reason: string): Check => ({ kind: "refuse", reason });
     const t = await this.client("retry-slot", {
       ...this.body(plan),
@@ -663,13 +690,14 @@ export class PaidFlow {
       this.noteMismatch(plan.clients);
       return refuse("settle-unconfirmed");
     }
-    if (t.status === "error") return refuse("retry-error");
+    if (t.status === "error") return refuse("settle-unconfirmed");
+    phase.v = "retry-settled";
     switch (answerOf(t)) {
       case "taken": {
         const slot = t.status === "ok" ? t.data.slot : undefined;
         // A slot we cannot name cannot be given back; its lease converts it.
         if (typeof slot !== "string" || !SLOT.test(slot))
-          return refuse("retry-error");
+          return refuse("retry-error"); // binding-checked: taken
         plan.slot = slot;
         plan.mode = "retry";
         if (plan.method !== "GET") {
@@ -967,7 +995,16 @@ export class PaidFlow {
       if (!retry && plan.releasable !== undefined) {
         try {
           const cas = await this.client("served", this.body(plan));
-          if (answerOf(cas) !== "served") this.counters.afterSettleFaults += 1;
+          const a = answerOf(cas);
+          // Coordinator's L1 decision on #25 (7.3 table, E3): a definite
+          // loss withholds; only a throw or an unreadable answer releases.
+          if (a === "already-served") {
+            plan.releasable = undefined;
+            phase.v = "retry-settled";
+            plan.release();
+            return refuse("already-served");
+          }
+          if (a !== "served") this.counters.afterSettleFaults += 1;
         } catch {
           this.counters.afterSettleFaults += 1;
         }
@@ -981,7 +1018,16 @@ export class PaidFlow {
       if (a === "served") {
         phase.v = "released"; // the point of no return
         plan.releasable = { body, transaction };
-        if (retry) await this.endSlot(plan, "return").catch(() => {});
+        // Opus M2 on #25: the release never waits on the slot's return; it
+        // runs under waitUntil (its lease covers a runtime that drops it).
+        if (retry) {
+          const back = this.endSlot(plan, "return").catch(() => {});
+          try {
+            ctx.waitUntil?.(back);
+          } catch {
+            // the return still runs; only its keep-alive is lost
+          }
+        }
         plan.release();
         return { kind: "release", body, transaction, payer: plan.payer };
       }
