@@ -766,6 +766,25 @@ for (const [name, make] of ADAPTERS) {
       expect(post.status).toBe(200);
     });
 
+    it("E3 L1: request mismatches are throttled per client IP, never per payer", async () => {
+      const h = make();
+      for (let i = 0; i < 10; i++)
+        h.arb.queue("verify", { status: "conflict" });
+      const ip = { "cf-connecting-ip": "198.51.100.7" };
+      for (let i = 0; i < 10; i++)
+        expect(
+          (await h.send("/article", { ...ip, "x-payment": pay() })).status,
+        ).toBe(402);
+      const throttled = await h.send("/article", { ...ip, "x-payment": pay() });
+      expect((await bodyOf(throttled)).error).toMatch(/settlement is busy/);
+      // Another client paying with the same payer is not locked out.
+      const other = await h.send("/article", {
+        "cf-connecting-ip": "203.0.113.9",
+        "x-payment": pay(),
+      });
+      expect(other.status).toBe(200);
+    });
+
     it("F2: a free path with a payment header passes, and a human is unaffected", async () => {
       const h = make();
       expect((await h.send("/free", { "x-payment": pay() })).status).toBe(200);
