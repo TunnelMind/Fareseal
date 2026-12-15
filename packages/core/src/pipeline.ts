@@ -49,6 +49,27 @@ export type Identity =
   /** Cryptographically wrong signature for the claimed key — the only spoof case. */
   | { kind: "spoofer"; claimedKey: string | null; claimedKeyId: string | null };
 
+/** The Web Bot Auth facts behind a verified identity (spec 187 F6). */
+export interface WbaFacts {
+  /** The keyid: the key's RFC 7638 thumbprint. */
+  keyId: string;
+  /** The Signature-Agent directory URL as the agent sent it. */
+  directoryUrl: string;
+  /** Covered components, in signature order. */
+  components: string[];
+  created: number;
+  expires: number;
+  /** The signature carried a nonce parameter (its value is never kept). */
+  nonce: boolean;
+}
+
+const WBA_FACTS = new WeakMap<Identity, WbaFacts>();
+
+/** The facts identify() verified for this identity object, if it is a verified agent. */
+export function wbaFactsOf(identity: Identity | null): WbaFacts | undefined {
+  return identity === null ? undefined : WBA_FACTS.get(identity);
+}
+
 export interface OfferBody {
   v: 1;
   price_usd: string;
@@ -291,7 +312,25 @@ export async function identify(
       },
     );
     if (result.state === "verified" && result.agentKey !== null) {
-      return { kind: "agent", agentKey: result.agentKey };
+      const agent: Identity = { kind: "agent", agentKey: result.agentKey };
+      // Spec 187 F6: the verification facts a paid receipt names, kept
+      // beside the identity (not on it, so identities still compare equal).
+      const p = result.params;
+      if (
+        result.keyId !== null &&
+        result.directoryUrl !== null &&
+        typeof p.created === "number" &&
+        typeof p.expires === "number"
+      )
+        WBA_FACTS.set(agent, {
+          keyId: result.keyId,
+          directoryUrl: result.directoryUrl,
+          components: [...(result.components ?? [])],
+          created: p.created,
+          expires: p.expires,
+          nonce: typeof p.nonce === "string",
+        });
+      return agent;
     }
     if (result.state === "invalid_signature") {
       return {

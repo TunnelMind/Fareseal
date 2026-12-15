@@ -170,6 +170,8 @@ export interface WbaResult {
   agentKey: string | null;
   directoryUrl: string | null;
   params: Record<string, string | number>;
+  /** The covered components, in signature order (spec 187 3.2); null before parse. */
+  components?: string[] | null;
 }
 
 export interface WbaInput {
@@ -234,7 +236,12 @@ export async function verifyWebBotAuth(
 
   const p = parsed.params;
   const keyId = typeof p.keyid === "string" ? p.keyid : null;
-  const base: Partial<WbaResult> = { keyId, directoryUrl, params: p };
+  const base: Partial<WbaResult> = {
+    keyId,
+    directoryUrl,
+    params: p,
+    components: [...parsed.components],
+  };
 
   if (!push("tag", p.tag === "web-bot-auth", `tag=${p.tag ?? "(absent)"}`))
     return result("malformed", base);

@@ -55,6 +55,7 @@ import {
 import {
   fareseal,
   makeArbiterClient,
+  type PaidReceiptHooks,
   type X402Adapter,
   type X402VerifyResult,
 } from "@tunnelmindai/fareseal-hono";
@@ -181,6 +182,14 @@ export interface CloudflareFaresealOptions {
     /** Per-response hold cap, bytes (default 8 MiB, at most 32 MiB). */
     maxResponseBytes?: number;
   };
+  /**
+   * Spec 187 F6: paid-request receipts (default off), with `arbiter` only.
+   * The receipt key's secret is read from env FARESEAL_RECEIPT_KEY
+   * (base64url, 32 bytes): a key of its own, never FARESEAL_SITE_KEY
+   * (constitution III.10). Missing, or equal to the site key: no receipts,
+   * and serving is unchanged.
+   */
+  paidReceipts?: Omit<PaidReceiptHooks, "key"> & { kid: string; iss: string };
   /** Periodic signed traffic snapshots (requires FARESEAL_SITE_KEY). */
   snapshots?: { url: string; intervalMs?: number };
   /**
@@ -842,6 +851,25 @@ export function createPagesMiddleware(
     const settling = Boolean(
       (opts.settle || opts.arbiter) && settleToken !== "",
     );
+    let paidReceipts: PaidReceiptHooks | undefined;
+    if (opts.paidReceipts && opts.arbiter) {
+      const receiptSeed = readEnv(env, "RECEIPT_KEY");
+      if (receiptSeed === "")
+        console.warn(
+          "fareseal: paidReceipts set but FARESEAL_RECEIPT_KEY is empty; no paid receipts",
+        );
+      else if (receiptSeed === seed)
+        console.error(
+          "fareseal: FARESEAL_RECEIPT_KEY equals FARESEAL_SITE_KEY; paid receipts need a separate key (III.10); none written",
+        );
+      else {
+        const { kid, iss, ...rest } = opts.paidReceipts;
+        paidReceipts = {
+          ...rest,
+          key: { secret: fromBase64Url(receiptSeed), kid, iss },
+        };
+      }
+    }
     const app = new Hono<{
       Bindings: {
         NEXT: (req?: Request) => Response | Promise<Response>;
@@ -879,6 +907,7 @@ export function createPagesMiddleware(
                   ? { maxResponseBytes: opts.arbiter.maxResponseBytes }
                   : {}),
               },
+              ...(paidReceipts ? { paidReceipts } : {}),
             }
           : opts.settle && routedFetch
             ? {
@@ -984,6 +1013,7 @@ export function createPagesMiddleware(
         toml,
         readEnv(context.env, "SITE_KEY") ? "k" : "",
         readEnv(context.env, "SETTLE_TOKEN") ? "s" : "",
+        readEnv(context.env, "RECEIPT_KEY") ? "r" : "",
         opts.binding !== undefined && context.env[opts.binding] ? "b" : "",
         readEnv(context.env, "ENV"),
       ].join("|");

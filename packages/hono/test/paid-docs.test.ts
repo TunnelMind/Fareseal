@@ -1,0 +1,62 @@
+// Spec 187 F9 and F3 acceptance: every agent-facing 402 reason F9 names is
+// listed in the operator docs with what to do, each has an agent-facing
+// text, and no after-stream settle (or `authorized` writer) exists.
+import { readFileSync } from "node:fs";
+import { expect, it } from "vitest";
+import { paymentError } from "../src/index.js";
+
+const root = new URL("../../../", import.meta.url);
+const read = (p: string) => readFileSync(new URL(p, root), "utf8");
+
+const F9_REASONS = [
+  "uncharged-pass-limit",
+  "valid-before-too-close",
+  "response-too-large",
+  "already-served",
+  "handler-error",
+  "payment-in-flight",
+  "payment-in-use",
+  "nonce-used",
+  "retry-error",
+  "retry-limit",
+  "retry-not-served",
+  "settle-unconfirmed",
+  "settle-throttled",
+  "payer-cooldown",
+];
+
+it("F9: every agent-facing reason is in the docs table and has its own text", () => {
+  const doc = read("docs/PAID-REQUESTS.md");
+  for (const r of F9_REASONS) {
+    expect(doc).toContain(`| \`${r}\``);
+    expect(paymentError(r, true)).not.toBe(r);
+  }
+  for (const point of [
+    "Abort after settle",
+    "Pages over-quota",
+    "store off and the writer on",
+    "fresh claim token per payment",
+    "An anonymous payment can be claimed",
+    "Retry the identical request",
+    "receipt_logged: false",
+    "fareseal:arbiter:in_doubt",
+    "GET content over 32 MiB cannot be bought",
+    "Broken state",
+    "retry_runs",
+  ])
+    expect(doc).toContain(point);
+});
+
+it("F3: no after-stream settle exists, and the writer never emits authorized", () => {
+  const sources = [
+    "packages/hono/src/index.ts",
+    "packages/hono/src/paid-flow.ts",
+    "packages/hono/src/receipts.ts",
+    "packages/cloudflare/src/index.ts",
+    "packages/core/src/config.ts",
+  ].map(read);
+  for (const s of sources) expect(s).not.toMatch(/after-stream|afterStream/);
+  expect(read("packages/core/src/paid-receipt.ts")).not.toContain(
+    '"authorized"',
+  );
+});

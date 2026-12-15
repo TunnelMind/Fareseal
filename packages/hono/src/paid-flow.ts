@@ -168,6 +168,17 @@ export interface FinishContext {
   waitUntil: ((p: Promise<unknown>) => void) | undefined;
   /** The handler deadline (ms since epoch), started before next(). */
   deadlineMs: number;
+  /**
+   * Spec 187 F6: called once when this request's settle answered (settled,
+   * or already-settled), whether or not the client is still there: the
+   * money moved, so the receipt is written even when nothing is released
+   * (F4). Must not throw; a throw is swallowed.
+   */
+  onSettled?: (s: {
+    own: boolean;
+    transaction: string;
+    receiptLogged?: boolean;
+  }) => void;
 }
 
 const ADDR = /^0x[0-9a-fA-F]{40}$/;
@@ -704,8 +715,8 @@ export class PaidFlow {
     phase: { v: Phase },
     waitUntil?: (p: Promise<unknown>) => void,
   ): Promise<
-    | { kind: "settled"; transaction: string }
-    | { kind: "already"; transaction: string }
+    | { kind: "settled"; transaction: string; receiptLogged?: boolean }
+    | { kind: "already"; transaction: string; receiptLogged?: boolean }
     | { kind: "refuse"; reason: string }
   > {
     phase.v = "doubt"; // from the settle request until its answer is parsed (F2)
@@ -740,9 +751,22 @@ export class PaidFlow {
             "fareseal: arbiter settled a payment but its payment record write failed (receipt_logged:false); data-api's record is behind",
           );
         }
+        // Present only on the call that moved the row into settled (F0).
+        const logged =
+          typeof r.data.receipt_logged === "boolean"
+            ? { receiptLogged: r.data.receipt_logged }
+            : {};
         return a === "settled"
-          ? { kind: "settled" as const, transaction: tx.toLowerCase() }
-          : { kind: "already" as const, transaction: tx.toLowerCase() };
+          ? {
+              kind: "settled" as const,
+              transaction: tx.toLowerCase(),
+              ...logged,
+            }
+          : {
+              kind: "already" as const,
+              transaction: tx.toLowerCase(),
+              ...logged,
+            };
       }
       switch (a) {
         case "unknown":
@@ -907,6 +931,17 @@ export class PaidFlow {
           return refuse(s.reason);
         }
         transaction = s.transaction;
+        try {
+          ctx.onSettled?.({
+            own: s.kind === "settled",
+            transaction: s.transaction,
+            ...(s.receiptLogged !== undefined
+              ? { receiptLogged: s.receiptLogged }
+              : {}),
+          });
+        } catch {
+          this.counters.afterSettleFaults += 1;
+        }
         if (s.kind === "settled") {
           // F1: this request's own settle answered settled: from here a
           // throw in Fareseal's code releases the body (Rule B exception).

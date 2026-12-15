@@ -437,6 +437,18 @@ the arrival request itself. `kept` comes from the same rule the agent ledger use
   identities) is recorded to the in-memory agent ledger, which keeps the user-agent and the path plus
   a count. Only the `path` and `user-agent` rows of such traffic read this.
 
+## Settle after serve and paid receipts (opt-in)
+
+<!-- DRAFT: agent-written; Josh rewrites public prose. -->
+With an F0 settle arbiter configured (`arbiter` in the Hono options,
+`arbiter: { url }` on Pages), a paid GET is served first and settled only
+after the site answers 2xx: a site error is never charged. Other methods are
+settled before the handler through the same arbiter row. Without an arbiter
+nothing changes. Optional paid-request receipts (`paidReceipts`, off by
+default) are signed with a separate receipt key, never the site key. Every
+402 reason, what an agent should do about it, and the limits an operator must
+know: [docs/PAID-REQUESTS.md](docs/PAID-REQUESTS.md).
+
 ## Honest limits — read before deploying
 
 - **Enforcement is soft.** Vouchers are stateless signed credits: parallel

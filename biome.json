@@ -30,6 +30,12 @@
         "packages/core/test/vectors/request-binding.json"
       ],
       "formatter": { "enabled": false }
+    },
+    {
+      "includes": ["packages/core/test/vendor/**"],
+      "formatter": { "enabled": false },
+      "linter": { "enabled": false },
+      "assist": { "enabled": false }
     }
   ],
   "assist": {

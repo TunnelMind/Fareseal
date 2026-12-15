@@ -26,6 +26,7 @@ import {
   type PipelineDeps,
   type PipelineRequest,
   parseConfig,
+  parseContentDigest,
   type ReceiptFacts,
   ReceiptReporter,
   receiptFactsFor,
@@ -41,6 +42,12 @@ import {
   type Phase,
   type Plan,
 } from "./paid-flow.js";
+import {
+  newPaidReceiptCounters,
+  type PaidReceiptCounters,
+  type PaidReceiptHooks,
+  writePaidReceipt,
+} from "./receipts.js";
 
 export type {
   ArbiterClient,
@@ -64,6 +71,13 @@ export {
   UNCHARGED_PER_PAYER,
   UNCHARGED_PER_PAYMENT,
 } from "./paid-flow.js";
+export type {
+  PaidFacts,
+  PaidReceiptCounters,
+  PaidReceiptHooks,
+  PaidReceiptStoreRecord,
+} from "./receipts.js";
+export { newPaidReceiptCounters, writePaidReceipt } from "./receipts.js";
 
 /**
  * Spec 187 settle after serve (F1-F5). Present = on (opt-in by URL, 7.3
@@ -187,6 +201,11 @@ export interface FaresealOptions {
    * the same arbiter). Absent: today's settle-then-serve.
    */
   arbiter?: ArbiterOptions;
+  /**
+   * Spec 187 F6: the optional paid-receipt hooks (writer, store, log),
+   * default off. Used only with `arbiter`: one receipt per settled payment.
+   */
+  paidReceipts?: PaidReceiptHooks;
   /** The maze handler; serves the prefix and receives consequence redirects. */
   maze?: MazeHandler;
   /** The Stripe adapter; mounts the webhook and redemption routes. */
@@ -925,6 +944,62 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
     console.warn(
       "fareseal: an arbiter is configured but x402 is not enabled; settle after serve does nothing",
     );
+  const receiptHooks = flow ? options.paidReceipts : undefined;
+  const receiptCounters: PaidReceiptCounters | undefined = receiptHooks
+    ? (receiptHooks.counters ?? newPaidReceiptCounters())
+    : undefined;
+  if (options.paidReceipts && !flow)
+    console.warn(
+      "fareseal: paidReceipts needs an arbiter (settle after serve); no paid receipt is written",
+    );
+  /**
+   * F6: write one paid receipt in waitUntil, after the settle answered.
+   * Never throws and never touches the response (point of no return).
+   */
+  const writeReceipt = (
+    c: Context,
+    f: {
+      identity: Identity | null;
+      status: number;
+      headers: Headers;
+      payer: string;
+      transaction: string;
+      via: "v1" | "v2" | "both" | undefined;
+    },
+  ): void => {
+    if (!receiptHooks || !receiptCounters || !x402) return;
+    try {
+      let requirement: Record<string, unknown> | undefined;
+      try {
+        requirement = x402.buildOffer(cfg, resourceOf(c)).requirement as
+          | Record<string, unknown>
+          | undefined;
+      } catch {
+        requirement = undefined;
+      }
+      const work = writePaidReceipt(receiptHooks, receiptCounters, {
+        identity: f.identity,
+        url: c.req.url,
+        method: c.req.method,
+        status: f.status,
+        headers: f.headers,
+        payer: f.payer,
+        transaction: f.transaction,
+        x402Version: f.via === "v2" ? 2 : 1,
+        requirement,
+        cfg,
+        digest: parseContentDigest(f.headers.get("content-digest")),
+        issuedAtMs:
+          options.nowS !== undefined ? options.nowS() * 1000 : Date.now(),
+      });
+      const w = waitUntilOf(c);
+      if (w) w(work);
+      else void work;
+    } catch (err) {
+      receiptCounters.failed += 1;
+      console.error("fareseal: paid receipt not started:", err);
+    }
+  };
   const errorOnly = (reason: string) =>
     ERROR_ONLY.has(reason) ||
     (flow !== undefined && ARBITER_ERROR_ONLY.has(reason));
@@ -1515,6 +1590,22 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
           connected: () => originalSignal?.aborted !== true,
           waitUntil: waitUntilOf(c),
           deadlineMs,
+          // F6 (Q5, one receipt per payment): this request's own `settled`,
+          // or an `already-settled` that moved the row (receipt_logged is
+          // present only on that call). Written even when the client left.
+          onSettled: (s) => {
+            const held = rb.held;
+            if (!held) return;
+            if (s.own || s.receiptLogged !== undefined)
+              writeReceipt(c, {
+                identity: decision.identity,
+                status: held.status,
+                headers: held.headers,
+                payer: plan.payer,
+                transaction: s.transaction,
+                via,
+              });
+          },
         },
         rb.phase,
       );
@@ -1579,6 +1670,28 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
           "fareseal: payment-response header failed after settle:",
           err,
         );
+      }
+      // F6: a non-GET settled through the arbiter before its handler gets its
+      // receipt once the origin answered a 2xx (a receipt never names a
+      // non-2xx: charged_on_error).
+      try {
+        if (
+          decision.reason === "paid" &&
+          rb.plan &&
+          payment?.ok &&
+          c.res.status >= 200 &&
+          c.res.status <= 299
+        )
+          writeReceipt(c, {
+            identity: decision.identity,
+            status: c.res.status,
+            headers: c.res.headers,
+            payer: payment.payer ?? rb.plan.payer,
+            transaction: payment.transaction ?? "",
+            via,
+          });
+      } catch {
+        // past the point of no return: never withholds
       }
       return;
     }
