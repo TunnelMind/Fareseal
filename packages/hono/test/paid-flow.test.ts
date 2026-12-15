@@ -69,6 +69,7 @@ async function setup() {
   const app = new Hono();
   app.use(
     fareseal({
+      clientIp: () => "198.51.100.9", // required in arbiter mode
       config: CFG,
       siteKeys: { secret, pub: await publicKeyOf(secret) },
       reporter,
@@ -123,6 +124,7 @@ describe("spec 187 F1: PASS_PAID only after a settled answer", () => {
     const app = new Hono();
     app.use(
       fareseal({
+        clientIp: () => "198.51.100.9", // required in arbiter mode
         config: CFG,
         x402: { buildOffer, verifyProof, settles: true },
         arbiter: {
@@ -197,6 +199,7 @@ describe("spec 187 E5: retry with a fresh Web Bot Auth signature", () => {
     const app = new Hono();
     app.use(
       fareseal({
+        clientIp: () => "198.51.100.9", // required in arbiter mode
         config: CFG,
         fetchDirectory: dirWith(bot.jwk),
         nowS: () => now,
@@ -279,6 +282,7 @@ async function probe(mode: "settling" | "arbiter") {
   const app = new Hono();
   app.use(
     fareseal({
+      clientIp: () => "198.51.100.9", // required in arbiter mode
       config: CFG,
       siteKeys: { secret, pub: await publicKeyOf(secret) },
       reporter,
@@ -418,6 +422,7 @@ describe("spec 187 M1 regression (the Opus probe P3): arbiter-mode refusals neve
     const app = new Hono();
     app.use(
       fareseal({
+        clientIp: () => "198.51.100.9", // required in arbiter mode
         config: CFG.replace("[toll]", "[maze]\nenabled = true\n[toll]"),
         fetchDirectory: dirWith(bot.jwk),
         nowS: () => NOW,
@@ -514,6 +519,7 @@ describe("spec 187 E3 M1, second direction: a null-bound row and a retry that ve
     const app = new Hono();
     app.use(
       fareseal({
+        clientIp: () => "198.51.100.9", // required in arbiter mode
         config: CFG,
         fetchDirectory: dirWith(bot.jwk),
         nowS: () => NOW,
@@ -629,6 +635,7 @@ describe("spec 187 Fable M3 / Opus L4 on #25: the request signal", () => {
   it("arbiter mode without requestSignal refuses to start", () => {
     expect(() =>
       fareseal({
+        clientIp: () => "198.51.100.9", // required in arbiter mode
         config: CFG,
         x402: { buildOffer, verifyProof, settles: true },
         arbiter: {

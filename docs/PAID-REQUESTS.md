@@ -37,6 +37,7 @@ fareseal({
     verifyLocal: verifyProof,
     requestSignal: "fires-on-disconnect", // required: see below
     // handlerBudgetMs: 10_000,       // 1 000-60 000
+    // counters: newPaidFlowCounters(), // filled in place; read it
     // maxResponseBytes: 8 * 1024 ** 2, // at most 32 MiB
   },
   // paidReceipts: { ... },           // optional, off by default (below)
@@ -56,19 +57,36 @@ served. So arbiter mode refuses to start without `requestSignal:
 state: a payment header gets 503, `/robots.txt` passes). Set it only when it
 is true:
 
-- **Cloudflare Workers and Pages:** a compatibility date of **2026-11-17 or
-  later** (the `enable_request_signal` flag is on by default from then), or
-  the `enable_request_signal` compatibility flag on an earlier date, and not
-  `disable_request_signal`.
+- **Cloudflare Workers and Pages:** **set the `enable_request_signal`
+  compatibility flag explicitly**, and not `disable_request_signal`.
+  Cloudflare's docs say the flag is on by default from compatibility date
+  2026-11-17; Fareseal has not verified that, so do not rely on the date
+  alone.
 - **Node (`@hono/node-server`), Bun, Deno:** the request signal aborts on a
   client disconnect.
 
-**`clientIp` (Hono).** The request-mismatch throttle keys on the client: a
-verified Web Bot Auth key when there is one, else the IP from `clientIp`,
-else one key shared by every anonymous client of the isolate. Without
-`clientIp`, one anonymous observer's mismatches throttle every anonymous
-payer of that isolate (error-only, retry later); Fareseal warns at startup.
-The Pages binding reads `cf-connecting-ip`.
+**`clientIp` is required (Hono).** The request-mismatch throttle keys on the
+client: a verified Web Bot Auth key when there is one, else the IP from
+`clientIp`. Without a client IP every anonymous client of the isolate would
+share one key, so one client's mismatches would throttle every anonymous
+payer; arbiter mode therefore refuses to start without `options.clientIp`.
+If your `clientIp` returns nothing for a request, that request falls back to
+the shared anonymous key. The Pages binding reads `cf-connecting-ip`.
+
+**Malformed keys.** A `FARESEAL_SITE_KEY` that is not a base64url 32-byte
+seed is Pages' broken state (a payment header gets 503, `/robots.txt`
+passes, other requests surface the `ConfigError`), never fail-open. An
+unusable `FARESEAL_RECEIPT_KEY` (or a Hono `paidReceipts.key.secret` that is
+not 32 bytes) only turns receipts off, logged once; serving is unchanged.
+
+**Flow counters.** Pass `arbiter.counters: newPaidFlowCounters()` (Hono and
+Pages) and read the object: per isolate, counts only. `rememberedRetries`
+counts retries this isolate entered from its own memory of a payment
+(already-settled or settle-unconfirmed). By design they make no settle call,
+so neither the settle bucket nor the payer cooldown applies; only the
+arbiter's retry slot and the request-mismatch throttle bound them. A rate
+that keeps climbing is one client hammering lookup and the slot with one
+payment: no money is at risk, but it is load.
 
 ### Limits and budgets
 
@@ -226,7 +244,7 @@ all three off, and Fareseal holds no datastore of its own.
   resolved by a later verify or lookup, and only that call carries
   `receipt_logged`. The isolate that made it owes the receipt and writes it
   at the first 2xx a retry run there holds (counters `receiptsOwed` and
-  `receiptsOwedWritten` on the flow). **Gap:** if no retry in that isolate
+  `receiptsOwedWritten` in the object passed as `arbiter.counters`). **Gap:** if no retry in that isolate
   ever holds a 2xx (the isolate is recycled, or the agent never retries
   there), that payment has no paid receipt; `receiptsOwed -
   receiptsOwedWritten` counts the ones still owed per isolate.

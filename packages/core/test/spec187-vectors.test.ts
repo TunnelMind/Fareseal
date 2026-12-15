@@ -12,12 +12,12 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
-  buildPaidReceipt,
   canonicalize,
   type PaidIdentity,
   publicKeyOf,
   toBase64Url,
 } from "../src/index.js";
+import { signPaidReceipt } from "../src/paid-receipt.js";
 import {
   SPEC187_INVALID,
   SPEC187_KEY,
@@ -72,7 +72,7 @@ describe("spec 187 conformance vectors (vendored, hash-pinned)", () => {
       ).toEqual({ ok: false, code: c.expect });
   });
 
-  it("Fareseal's builder rebuilds every settled valid case byte for byte", async () => {
+  it("Fareseal's signer rebuilds every settled valid case byte for byte", async () => {
     let rebuilt = 0;
     for (const c of SPEC187_VALID.cases) {
       const p = c.payload as {
@@ -94,7 +94,7 @@ describe("spec 187 conformance vectors (vendored, hash-pinned)", () => {
         p.response.commitment !== undefined
           ? `sha256:${sha('{"report":"TEST-ONLY body","n":1}\n')}`
           : null;
-      const r = await buildPaidReceipt(
+      const r = await signPaidReceipt(
         {
           issuedAtMs: p.issued_at_ms,
           policyId: p.policy_id,
@@ -118,16 +118,14 @@ describe("spec 187 conformance vectors (vendored, hash-pinned)", () => {
         },
         SPEC187_KEY,
         {
-          receiptId: p.receipt_id,
-          salts: {
-            request: testBytes(`${n} salt request`),
-            payer: testBytes(`${n} salt payer`),
-            settlement: testBytes(`${n} salt settlement`),
-            ...(digest !== null
-              ? { response: testBytes(`${n} salt response`) }
-              : {}),
-          },
+          request: testBytes(`${n} salt request`),
+          payer: testBytes(`${n} salt payer`),
+          settlement: testBytes(`${n} salt settlement`),
+          ...(digest !== null
+            ? { response: testBytes(`${n} salt response`) }
+            : {}),
         },
+        p.receipt_id,
       );
       expect(canonicalize(JSON.parse(r.payload)), n).toBe(canonicalize(p));
       expect(hex(r.statement), n).toBe(c.statement_hex);
@@ -145,5 +143,11 @@ describe("spec 187 conformance vectors (vendored, hash-pinned)", () => {
     expect(unsettled.map((c) => c.name)).toEqual(["verified-unsettled"]);
     // buildPaidReceipt has no state input: every statement it signs says
     // settled (F6: the writer never emits `authorized`; paid-receipt.test.ts).
+  });
+
+  it("Fable low on #26: the fixed-salt signer is not on the package's surface", async () => {
+    const pkg = await import("../src/index.js");
+    expect("signPaidReceipt" in pkg).toBe(false);
+    expect(pkg.buildPaidReceipt.length).toBe(2);
   });
 });

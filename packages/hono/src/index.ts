@@ -39,6 +39,7 @@ import type { ArbiterClient } from "./arbiter.js";
 import {
   type LocalVerify,
   PaidFlow,
+  type PaidFlowCounters,
   type Phase,
   type Plan,
 } from "./paid-flow.js";
@@ -66,6 +67,7 @@ export {
   HANDLER_BUDGET_MS_DEFAULT,
   ISOLATE_HOLD_CAP,
   MISMATCH_LIMIT,
+  newPaidFlowCounters,
   RESPONSE_CAP_DEFAULT,
   RESPONSE_CAP_MAX,
   UNCHARGED_PER_PAYER,
@@ -94,6 +96,12 @@ export interface ArbiterOptions {
   /** Per-response hold cap, bytes (default 8 MiB, at most 32 MiB). */
   maxResponseBytes?: number;
   /**
+   * The flow's per-isolate counters, filled in place: pass
+   * newPaidFlowCounters() and read it (receiptsOwed, receiptsOwedWritten,
+   * rememberedRetries, afterSettleFaults, receiptLoggedFalse).
+   */
+  counters?: PaidFlowCounters;
+  /**
    * The operator states that the runtime aborts the incoming request's
    * `signal` when the client disconnects (spec 187 F4: an abort after the
    * settle leaves `served` unset, so the agent's retry is served). Required:
@@ -101,7 +109,8 @@ export interface ArbiterOptions {
    * never fires would mark `served` for a client that is gone (paid, never
    * served). It fires on Node (@hono/node-server), Bun and Deno; on
    * Cloudflare Workers and Pages only with the `enable_request_signal`
-   * compatibility flag, on by default from compatibility date 2026-11-17.
+   * compatibility flag: set it explicitly rather than relying on a
+   * compatibility date that turns it on by default.
    */
   requestSignal: "fires-on-disconnect";
 }
@@ -959,13 +968,15 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
       "fires-on-disconnect"
   )
     throw new Error(
-      'arbiter mode needs arbiter.requestSignal: "fires-on-disconnect" (Workers/Pages: the enable_request_signal compatibility flag, default from 2026-11-17)',
+      'arbiter mode needs arbiter.requestSignal: "fires-on-disconnect" (Workers/Pages: set the enable_request_signal compatibility flag)',
     );
-  // Fable L5 on #25: the mismatch throttle keys on the client; without a
-  // client IP an anonymous observer shares one isolate-wide key.
+  // Fable L5 on #25 / L1 r2 on #25: the mismatch throttle keys on the
+  // client; without a client IP every anonymous client shares one
+  // isolate-wide key, so one client's mismatches would throttle every
+  // anonymous payer. Required in arbiter mode, like requestSignal.
   if (options.arbiter && options.clientIp === undefined)
-    console.warn(
-      "fareseal: arbiter mode without options.clientIp: request mismatches from anonymous clients share one throttle key",
+    throw new Error(
+      "arbiter mode needs options.clientIp (a client IP source you trust): the request-mismatch throttle keys on it",
     );
   const flow =
     options.arbiter && options.x402 && cfg.toll.x402.enabled
@@ -978,6 +989,9 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
           ...(options.arbiter.maxResponseBytes !== undefined
             ? { maxResponseBytes: options.arbiter.maxResponseBytes }
             : {}),
+          ...(options.arbiter.counters !== undefined
+            ? { counters: options.arbiter.counters }
+            : {}),
         })
       : undefined;
   if (options.arbiter && !flow)
@@ -988,16 +1002,29 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
   // Compared as decoded key bytes; equal keys write no paid receipt.
   const sameKey = (a: Uint8Array, b: Uint8Array): boolean =>
     a.length === b.length && a.every((x, i) => x === b[i]);
+  // Fable M1 r2 on #26: an unusable receipt key (not 32 bytes) turns the
+  // optional hooks off, logged once here; serving is never touched.
+  const receiptSecret: unknown = options.paidReceipts?.key?.secret;
+  const receiptKeyUsable =
+    receiptSecret instanceof Uint8Array && receiptSecret.length === 32;
+  if (options.paidReceipts !== undefined && !receiptKeyUsable)
+    console.error(
+      "fareseal: paidReceipts.key.secret is not a 32-byte Ed25519 seed; no paid receipts",
+    );
   const receiptKeyIsSiteKey =
     options.paidReceipts !== undefined &&
+    receiptKeyUsable &&
     options.siteKeys !== undefined &&
+    options.siteKeys.secret instanceof Uint8Array &&
     sameKey(options.paidReceipts.key.secret, options.siteKeys.secret);
   if (receiptKeyIsSiteKey)
     console.error(
       "fareseal: the paid receipt key equals the site key; paid receipts need a separate key (III.10); none written",
     );
   const receiptHooks =
-    flow && !receiptKeyIsSiteKey ? options.paidReceipts : undefined;
+    flow && receiptKeyUsable && !receiptKeyIsSiteKey
+      ? options.paidReceipts
+      : undefined;
   const receiptCounters: PaidReceiptCounters | undefined = receiptHooks
     ? (receiptHooks.counters ?? newPaidReceiptCounters())
     : undefined;

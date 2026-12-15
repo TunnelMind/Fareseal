@@ -334,24 +334,38 @@ export function paidProtectedHeader(key: {
 export async function buildPaidReceipt(
   input: PaidReceiptInput,
   key: PaidReceiptKey,
-  /**
-   * @internal Conformance vectors only (spec 187 contracts/vectors): fixed
-   * salts and receipt id, so a test can rebuild the spec's statements byte
-   * for byte. Production never passes it: both come from the CSPRNG.
-   */
-  fixed?: { salts: PaidReceiptSalts; receiptId: string },
+): Promise<PaidReceipt> {
+  return signPaidReceipt(
+    input,
+    key,
+    {
+      request: salt(),
+      payer: salt(),
+      settlement: salt(),
+      ...(input.digest !== null ? { response: salt() } : {}),
+    },
+    newReceiptId(),
+  );
+}
+
+/**
+ * @internal Not exported from the package (index.ts leaves it out). The
+ * signer with its salts and receipt id given: buildPaidReceipt passes fresh
+ * CSPRNG values; only the conformance-vector test (spec 187
+ * contracts/vectors) passes the fixtures' fixed ones, to rebuild the spec's
+ * statements byte for byte (Fable low on #26: kept off the exported
+ * signature).
+ */
+export async function signPaidReceipt(
+  input: PaidReceiptInput,
+  key: PaidReceiptKey,
+  salts: PaidReceiptSalts,
+  receiptId: string,
 ): Promise<PaidReceipt> {
   if (!/^0x[0-9a-f]{40}$/.test(input.payer)) throw new Error("payer");
   if (!/^0x[0-9a-f]{64}$/.test(input.transaction))
     throw new Error("transaction");
   if (input.status < 200 || input.status > 299) throw new Error("status");
-  const salts: PaidReceiptSalts = fixed?.salts ?? {
-    request: salt(),
-    payer: salt(),
-    settlement: salt(),
-    ...(input.digest !== null ? { response: salt() } : {}),
-  };
-  const receiptId = fixed?.receiptId ?? newReceiptId();
   const payload = {
     v: PAID_RECEIPT_V,
     receipt_id: receiptId,

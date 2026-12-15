@@ -35,7 +35,9 @@ import {
 } from "../../core/test/vendor/spec187-verify.mjs";
 import {
   fareseal,
+  newPaidFlowCounters,
   newPaidReceiptCounters,
+  type PaidFlowCounters,
   type PaidReceiptHooks,
   type PaidReceiptStoreRecord,
 } from "../src/index.js";
@@ -70,7 +72,11 @@ async function setup(
       headers: { "content-digest": `sha-256=:${DIGEST_B64}:` },
     }),
   hooksOn = true,
-  extra: { arb?: FakeArbiter; siteSecret?: Uint8Array } = {},
+  extra: {
+    arb?: FakeArbiter;
+    siteSecret?: Uint8Array;
+    flowCounters?: PaidFlowCounters;
+  } = {},
 ) {
   const bot = await makeAgent();
   // The spec's pinned TEST-ONLY key (Opus L2 on #26).
@@ -110,6 +116,7 @@ async function setup(
   const app = new Hono();
   app.use(
     fareseal({
+      clientIp: () => "198.51.100.9", // required in arbiter mode
       config: CFG,
       fetchDirectory: dirWith(bot.jwk),
       nowS: () => NOW,
@@ -118,6 +125,7 @@ async function setup(
         client: arb.client,
         verifyLocal: verifyProof,
         requestSignal: "fires-on-disconnect",
+        ...(extra.flowCounters ? { counters: extra.flowCounters } : {}),
       },
       ...(extra.siteSecret
         ? {
@@ -146,7 +154,8 @@ async function setup(
           signature: wba.signature,
           "signature-input": wba.signatureInput,
           "signature-agent": wba.signatureAgent,
-          "x-payment": xPayment,
+          // "" sends no payment header (an unpaid agent).
+          ...(xPayment !== "" ? { "x-payment": xPayment } : {}),
         },
         ...(init.signal ? { signal: init.signal } : {}),
       },
@@ -426,5 +435,56 @@ describe("spec 187 F6 paid receipts (hono)", () => {
     const r = await s.send(pay());
     expect(r.status).toBe(402);
     expect(s.counters.written).toBe(1);
+  });
+
+  it("Fable M1 r2 on #26 (Hono): a receipt key that is not 32 bytes turns receipts off; serving is unchanged", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const s = await setup({
+      key: { secret: new Uint8Array(31).fill(3), kid: KID, iss: ISS },
+    });
+    expect(
+      err.mock.calls.some((c) =>
+        String(c[0]).includes("not a 32-byte Ed25519 seed"),
+      ),
+    ).toBe(true);
+    const unpaid = await s.send("");
+    expect(unpaid.status).toBe(402);
+    expect(
+      ((await unpaid.clone().json()) as { accepts?: unknown[] }).accepts,
+    ).toHaveLength(1);
+    expect(await unpaid.text()).not.toContain("paid content");
+    const paid = await s.send(pay());
+    expect(paid.status).toBe(200);
+    expect(await paid.text()).toBe("paid content");
+    expect(s.counters.written).toBe(0);
+    expect(s.stored).toHaveLength(0);
+    err.mockRestore();
+  });
+
+  it("Fable L1 r2 on #25: arbiter mode refuses to start without options.clientIp", () => {
+    expect(() =>
+      fareseal({
+        config: CFG,
+        x402: { buildOffer, verifyProof, settles: true },
+        arbiter: {
+          client: new FakeArbiter().client,
+          verifyLocal: verifyProof,
+          requestSignal: "fires-on-disconnect",
+        },
+      }),
+    ).toThrow(/clientIp/);
+  });
+
+  it("Opus L-r2-2 on #25: memory-entered retries are counted (they skip the settle bucket by design)", async () => {
+    const arb = new FakeArbiter();
+    const flowCounters = newPaidFlowCounters();
+    const s = await setup({}, undefined, true, { arb, flowCounters });
+    const p = pay();
+    expect((await s.send(p)).status).toBe(200);
+    expect(flowCounters.rememberedRetries).toBe(0);
+    await s.send(p); // this isolate remembers it: straight to the lookup
+    await s.send(p);
+    expect(flowCounters.rememberedRetries).toBe(2);
+    expect(arb.ops("settle")).toHaveLength(1);
   });
 });

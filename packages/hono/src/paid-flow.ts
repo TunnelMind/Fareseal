@@ -37,6 +37,11 @@ export type LocalVerify = (
 export interface PaidFlowOptions {
   /** The F0 arbiter (makeArbiterClient). Its presence turns this flow on. */
   client: ArbiterClient;
+  /**
+   * Where the flow counts (filled in place, per isolate): pass your own
+   * object (newPaidFlowCounters()) to read them. Counts only, no payer.
+   */
+  counters?: PaidFlowCounters;
   /** Local verifyProof: signature, recipient, value, asset, network, window. */
   verifyLocal: LocalVerify;
   /**
@@ -262,17 +267,29 @@ export interface PaidFlowCounters {
   receiptsOwedWritten: number;
   /** F1 point of no return: throws after a settled answer that were logged and swallowed. */
   afterSettleFaults: number;
+  /**
+   * F4 (Opus L-r2-2 on #25): retries entered from this isolate's memory
+   * (already-settled or settle-unconfirmed). By design they make no settle
+   * call, so they skip the settle bucket and the payer cooldown; only the
+   * arbiter's retry slot and the mismatch throttle bound them. A rate that
+   * climbs here is a client hammering lookup/take with one payment.
+   */
+  rememberedRetries: number;
 }
+
+/** A zeroed PaidFlowCounters, to pass as `arbiter.counters` and read. */
+export const newPaidFlowCounters = (): PaidFlowCounters => ({
+  receiptLoggedFalse: 0,
+  receiptsOwed: 0,
+  receiptsOwedWritten: 0,
+  afterSettleFaults: 0,
+  rememberedRetries: 0,
+});
 
 export class PaidFlow {
   readonly budgetMs: number;
   readonly capBytes: number;
-  readonly counters: PaidFlowCounters = {
-    receiptLoggedFalse: 0,
-    receiptsOwed: 0,
-    receiptsOwedWritten: 0,
-    afterSettleFaults: 0,
-  };
+  readonly counters: PaidFlowCounters;
   private readonly client: ArbiterClient;
   private readonly verifyLocal: LocalVerify;
   // Keyed `${payer}:${nonce as a number}`, the EIP-3009 identity.
@@ -303,6 +320,7 @@ export class PaidFlow {
   private readonly receiptOwed = new Map<string, boolean>();
 
   constructor(opts: PaidFlowOptions) {
+    this.counters = opts.counters ?? newPaidFlowCounters();
     this.client = opts.client;
     this.verifyLocal = opts.verifyLocal;
     const budget = opts.handlerBudgetMs ?? HANDLER_BUDGET_MS_DEFAULT;
@@ -500,6 +518,7 @@ export class PaidFlow {
     // makes no settle call, so neither the cooldown nor the settle bucket
     // (which protect the settle) applies to it.
     if (entered === "seen" || entered === "memory") {
+      this.counters.rememberedRetries += 1;
       const r = await this.retryPath(plan, entered, phase);
       if (r !== "fresh") return r;
       phase.v = "fresh"; // memory-entered and the lookup said unused (F2)
