@@ -17,172 +17,24 @@ import {
 } from "@tunnelmindai/fareseal-hono";
 import { Hono } from "hono";
 import { describe, expect, it, vi } from "vitest";
-import {
-  makeAuth,
-  payment,
-  signAuth,
-} from "../../adapter-x402/test/fixtures/payment.js";
 import { FakeArbiter, TX_A } from "../../hono/test/fixtures/arbiter.js";
 import { createPagesMiddleware } from "../src/index.js";
 import { agent, toml } from "./helpers.js";
+import {
+  ADAPTERS,
+  ARBITER_URL,
+  bodyOf,
+  CLAIM,
+  gate,
+  nowS,
+  pagesHarness,
+  paidHeader,
+  pay,
+  SITE,
+} from "./paid-harness.js";
 
-const ARBITER_URL = "https://data.example/v1/fareseal/arbiter";
-const SITE = "https://site.example";
-const CLAIM = "69hfZ9NKjfBy4Q83VNHAtzOR1hLkhABvUWVXrICDL7k";
-
-const nowS = () => Math.floor(Date.now() / 1000);
-let nonceSeq = 0;
-/** A valid testnet payment at the price (0.001 = 1000 atomics), unique nonce. */
-function pay(o: { value?: string; validBefore?: number; nonce?: string } = {}) {
-  nonceSeq += 1;
-  const auth = makeAuth({
-    value: o.value ?? "1000",
-    validAfter: "0",
-    validBefore: String(o.validBefore ?? nowS() + 300),
-    nonce:
-      o.nonce ??
-      `0x${nonceSeq.toString(16).padStart(8, "0")}${crypto.randomUUID().replaceAll("-", "")}${"0".repeat(24)}`,
-  });
-  return payment(auth, signAuth(auth));
-}
-
-type Origin = (req: Request) => Response | Promise<Response>;
-
-interface Harness {
-  arb: FakeArbiter;
-  /** Calls to the origin handler (the order log records "handler"). */
-  originCalls: () => number;
-  seen: Request[];
-  order: string[];
-  waits: Promise<unknown>[];
-  send(
-    path: string,
-    headers?: Record<string, string>,
-    init?: { method?: string; signal?: AbortSignal },
-  ): Promise<Response>;
-}
-
-interface Make {
-  origin?: Origin;
-  arb?: FakeArbiter;
-  handlerBudgetMs?: number;
-  maxResponseBytes?: number;
-}
-
-function hookOrder(arb: FakeArbiter, order: string[]) {
-  const inner = arb.client;
-  arb.client = async (op, body) => {
-    order.push(op);
-    return inner(op, body);
-  };
-}
-
-function honoHarness(m: Make = {}): Harness {
-  const arb = m.arb ?? new FakeArbiter();
-  const order: string[] = [];
-  hookOrder(arb, order);
-  const seen: Request[] = [];
-  const waits: Promise<unknown>[] = [];
-  let calls = 0;
-  const origin = m.origin ?? (() => new Response("paid content"));
-  const app = new Hono();
-  app.use(
-    fareseal({
-      config: toml(),
-      clientIp: (c) => c.req.header("cf-connecting-ip"),
-      x402: { buildOffer, verifyProof, settles: true },
-      arbiter: {
-        client: (op, body) => arb.client(op, body),
-        verifyLocal: verifyProof,
-        ...(m.handlerBudgetMs ? { handlerBudgetMs: m.handlerBudgetMs } : {}),
-        ...(m.maxResponseBytes ? { maxResponseBytes: m.maxResponseBytes } : {}),
-      },
-    }),
-  );
-  app.all("*", async (c) => {
-    calls += 1;
-    order.push("handler");
-    seen.push(c.req.raw);
-    return origin(c.req.raw);
-  });
-  return {
-    arb,
-    order,
-    seen,
-    waits,
-    originCalls: () => calls,
-    send: async (path, headers = {}, init = {}) =>
-      app.request(
-        `${SITE}${path}`,
-        {
-          method: init.method ?? "GET",
-          headers: { ...agent(), ...headers },
-          ...(init.signal ? { signal: init.signal } : {}),
-        },
-        { WAIT_UNTIL: (p: Promise<unknown>) => waits.push(p) },
-      ),
-  };
-}
-
-function pagesHarness(m: Make = {}): Harness {
-  const arb = m.arb ?? new FakeArbiter();
-  const order: string[] = [];
-  hookOrder(arb, order);
-  const seen: Request[] = [];
-  const waits: Promise<unknown>[] = [];
-  let calls = 0;
-  const origin = m.origin ?? (() => new Response("paid content"));
-  const mw = createPagesMiddleware({
-    config: toml(),
-    arbiter: {
-      url: ARBITER_URL,
-      ...(m.handlerBudgetMs ? { handlerBudgetMs: m.handlerBudgetMs } : {}),
-      ...(m.maxResponseBytes ? { maxResponseBytes: m.maxResponseBytes } : {}),
-    },
-    fetch: (url, init) => arb.fetch(url, init),
-  });
-  return {
-    arb,
-    order,
-    seen,
-    waits,
-    originCalls: () => calls,
-    send: async (path, headers = {}, init = {}) => {
-      const request = new Request(`${SITE}${path}`, {
-        method: init.method ?? "GET",
-        headers: { ...agent(), ...headers },
-        ...(init.signal ? { signal: init.signal } : {}),
-      });
-      let nexts = 0;
-      const res = await mw({
-        request,
-        env: { FARESEAL_SETTLE_TOKEN: arb.token },
-        next: async (req?: Request) => {
-          nexts += 1;
-          // F5: context.next() at most once per request.
-          expect(nexts).toBe(1);
-          calls += 1;
-          order.push("handler");
-          const r = req ?? request;
-          seen.push(r);
-          return origin(r);
-        },
-        waitUntil: (p) => waits.push(p),
-      });
-      return res;
-    },
-  };
-}
-
-const ADAPTERS = [
-  ["hono", honoHarness],
-  ["pages", pagesHarness],
-] as const;
-
-async function bodyOf(r: Response) {
-  return (await r.json()) as { error?: string; accepts?: unknown[] };
-}
-const paidHeader = (r: Response) => r.headers.get("x-payment-response");
+const bindingOf = (path: string, method = "GET") =>
+  requestBinding(requestBindingInputOf(`${SITE}${path}`, method));
 
 for (const [name, make] of ADAPTERS) {
   describe(`spec 187 settle after serve (${name})`, () => {
@@ -391,7 +243,7 @@ for (const [name, make] of ADAPTERS) {
       expect(h.arb.ops("settle")).toHaveLength(1);
     });
 
-    it("F1(k): the race: A unknown, B already-settled wins served once, a third attempt is already-served", async () => {
+    it("F1(k)/F4: A unknown, the tx lands, B resolves it through the lookup (data-api's path) and is served once; a third attempt is already-served", async () => {
       const arb = new FakeArbiter();
       const a = make({ arb });
       const p = pay();
@@ -768,7 +620,7 @@ for (const [name, make] of ADAPTERS) {
       expect(r.headers.get("etag")).toBe('"e1"');
     });
 
-    it("F1 point of no return: after its own settled answer, a lost or unreadable served mark still releases", async () => {
+    it("F1 point of no return: after its own settled answer, an unreadable served mark still releases", async () => {
       const h = make();
       h.arb.queue("served", { status: "conflict" }, { status: "error" });
       const r1 = await h.send("/article", { "x-payment": pay() });
@@ -782,6 +634,362 @@ for (const [name, make] of ADAPTERS) {
         { method: "POST" },
       );
       expect(post.status).toBe(200);
+    });
+
+    it("L1 decision on #25 (7.3 table, E3): after its own settled answer, a definite already-served withholds", async () => {
+      const h = make();
+      h.arb.queue(
+        "served",
+        { status: "ok", data: { answer: "already-served" } },
+        { status: "ok", data: { answer: "already-served" } },
+      );
+      const r = await h.send("/article", { "x-payment": pay() });
+      expect(r.status).toBe(402);
+      expect((await bodyOf(r)).error).toMatch(/already served/);
+      const post = await h.send(
+        "/form",
+        { "x-payment": pay() },
+        { method: "POST" },
+      );
+      expect(post.status).toBe(402);
+      expect(h.originCalls()).toBe(1); // the GET ran; the POST never did
+    });
+
+    it("F1(k): the real already-settled path: B's own settle answers already-settled, B wins served; B's memory is unchanged", async () => {
+      const arb = new FakeArbiter();
+      const ga = gate();
+      const gb = gate();
+      const a = make({
+        arb,
+        origin: async () => {
+          await ga.wait;
+          return new Response("paid content");
+        },
+      });
+      const b = make({
+        arb,
+        origin: async () => {
+          await gb.wait;
+          return new Response("paid content");
+        },
+      });
+      const p = pay();
+      const binding = await bindingOf("/article");
+      // A's settle lands on chain but its answer is lost (unknown).
+      arb.queue("settle", () => {
+        arb.seed(p, { state: "settled", binding });
+        return { status: "ok", data: { answer: "unknown" } };
+      });
+      const pa = a.send("/article", { "x-payment": p });
+      const pb = b.send("/article", { "x-payment": p });
+      await new Promise((r) => setTimeout(r, 20)); // both past F0 verify
+      ga.open();
+      const ra = await pa;
+      expect(ra.status).toBe(402);
+      expect((await bodyOf(ra)).accepts).toBeUndefined();
+      gb.open();
+      const rb = await pb;
+      expect(rb.status).toBe(200);
+      expect(await rb.text()).toBe("paid content");
+      expect(arb.ops("settle")).toHaveLength(2);
+      expect(arb.row(p)?.served).toBe(true);
+      // B's seenPayments was not written by another request's settle: its
+      // next attempt starts at F0 verify, not at its memory's lookup.
+      const before = arb.calls.length;
+      const again = await b.send("/article", { "x-payment": p });
+      expect(arb.calls[before]?.op).toBe("verify");
+      expect((await bodyOf(again)).error).toMatch(/already served/);
+    });
+
+    it("Fable M2 on #25: a paid GET whose origin answers 204 or 205 is released with its own status and the payment response", async () => {
+      for (const status of [204, 205]) {
+        const h = make({
+          origin: () =>
+            new Response(null, { status, headers: { "x-origin": "kept" } }),
+        });
+        const p = pay();
+        const r = await h.send("/article", { "x-payment": p });
+        expect(r.status).toBe(status);
+        expect(r.headers.get("x-origin")).toBe("kept");
+        expect(JSON.parse(atob(paidHeader(r) ?? ""))).toMatchObject({
+          success: true,
+          transaction: TX_A,
+        });
+        expect(h.arb.row(p)?.served).toBe(true);
+      }
+    });
+
+    it("F1(j): with no arbiter configured the flow is today's settle-then-serve", async () => {
+      const h = make({ mode: "settle" });
+      const r = await h.send("/article", { "x-payment": pay() });
+      expect(r.status).toBe(200);
+      expect(h.order).toEqual(["settle", "handler"]);
+      expect(h.arb.calls).toHaveLength(0);
+      expect(JSON.parse(atob(paidHeader(r) ?? ""))).toMatchObject({
+        transaction: TX_A,
+      });
+    });
+
+    it("E2: a settle answering failed with cause operator_fault is settle-unconfirmed, never a payer fault", async () => {
+      const h = make();
+      h.arb.queue("settle", {
+        status: "ok",
+        data: { answer: "failed", cause: "operator_fault", reason: "x" },
+      });
+      const r = await h.send("/article", { "x-payment": pay() });
+      expect(r.status).toBe(402);
+      const b = await bodyOf(r);
+      expect(b.accepts).toBeUndefined();
+      expect(b.error).toMatch(/do not sign a new payment/);
+    });
+
+    it("E5: not-settled from the take or from `served` maps to settle-unconfirmed", async () => {
+      const h = make();
+      const p = pay();
+      h.arb.seed(p, { state: "settled", binding: await bindingOf("/article") });
+      h.arb.queue("retry-slot", {
+        status: "ok",
+        data: { answer: "not-settled" },
+      });
+      const a = await h.send("/article", { "x-payment": p });
+      expect((await bodyOf(a)).error).toMatch(/do not sign a new payment/);
+      h.arb.queue("served", { status: "ok", data: { answer: "not-settled" } });
+      const b = await h.send("/article", { "x-payment": p });
+      expect(b.status).toBe(402);
+      expect((await bodyOf(b)).error).toMatch(/do not sign a new payment/);
+    });
+
+    it("E3 / Fable L4: the real observer sequence: verify settled, lookup, take 409; the agent is served once", async () => {
+      const h = make();
+      const p = pay();
+      const r = await h.send("/article", {
+        "x-payment": p,
+        "fareseal-claim": CLAIM,
+      });
+      expect(r.status).toBe(200);
+      for (const claim of [undefined, "A".repeat(43)]) {
+        const before = h.arb.calls.length;
+        const o = await make({ arb: h.arb }).send("/article", {
+          "x-payment": p,
+          ...(claim ? { "fareseal-claim": claim } : {}),
+        });
+        expect(o.status).toBe(402);
+        expect((await bodyOf(o)).error).toMatch(/do not sign a new payment/);
+        expect(h.arb.calls.slice(before).map((c) => c.op)).toEqual([
+          "verify",
+          "lookup",
+          "retry-slot",
+        ]);
+      }
+      expect(h.originCalls()).toBe(1);
+    });
+
+    it("F3: the 64 MiB per-isolate hold cap: with two 30 MiB bodies held, a third declared 30 MiB is refused without reading", async () => {
+      const g = gate();
+      let n = 0;
+      const MB30 = 30 * 1024 * 1024;
+      const h = make({
+        maxResponseBytes: 32 * 1024 * 1024,
+        origin: () => {
+          n += 1;
+          if (n <= 2)
+            return new Response(
+              new ReadableStream({
+                async start(ctl) {
+                  ctl.enqueue(new Uint8Array(MB30));
+                  await g.wait;
+                  ctl.close();
+                },
+              }),
+            );
+          return new Response("small", {
+            headers: { "content-length": String(MB30) },
+          });
+        },
+      });
+      const one = h.send("/a", { "x-payment": pay() });
+      const two = h.send("/b", { "x-payment": pay() });
+      await new Promise((r) => setTimeout(r, 50)); // both holding 30 MiB
+      const three = await h.send("/c", { "x-payment": pay() });
+      expect(three.status).toBe(402);
+      expect((await bodyOf(three)).error).toMatch(/exceeded the size/);
+      g.open();
+      expect((await one).status).toBe(200);
+      expect((await two).status).toBe(200);
+      expect(h.arb.ops("settle")).toHaveLength(2);
+    });
+
+    it("F4: concurrent retries in two isolates: the second gets payment-in-flight while the first holds the slot, then already-served", async () => {
+      const arb = new FakeArbiter();
+      const g = gate();
+      const a = make({
+        arb,
+        origin: async () => {
+          await g.wait;
+          return new Response("paid content");
+        },
+      });
+      const b = make({ arb });
+      const p = pay();
+      arb.seed(p, { state: "settled", binding: await bindingOf("/article") });
+      const pa = a.send("/article", { "x-payment": p });
+      await new Promise((r) => setTimeout(r, 20));
+      const rb1 = await b.send("/article", { "x-payment": p });
+      expect((await bodyOf(rb1)).error).toMatch(/being settled by another/);
+      g.open();
+      expect((await pa).status).toBe(200);
+      const rb2 = await b.send("/article", { "x-payment": p });
+      expect((await bodyOf(rb2)).error).toMatch(/already served/);
+      expect(b.originCalls()).toBe(0);
+    });
+
+    it("F4: payer-cooldown and settle-throttled on a payment whose row is unknown are error-only, never the offer", async () => {
+      const h = make();
+      // Three payer faults put the payer in cooldown.
+      for (let i = 0; i < 3; i++) {
+        h.arb.queue("verify", {
+          status: "ok",
+          data: { answer: "invalid", reason: "insufficient_funds" },
+        });
+        await h.send("/article", { "x-payment": pay() });
+      }
+      const p = pay();
+      h.arb.seed(p, { state: "unknown", binding: await bindingOf("/article") });
+      const cool = await h.send("/article", { "x-payment": p });
+      expect(cool.status).toBe(402);
+      const cb = await bodyOf(cool);
+      expect(cb.accepts).toBeUndefined();
+      expect(cb.error).toMatch(/cooling down|retry the same payment/);
+
+      const t = make();
+      // Drain the settle bucket (20 tokens, 5/s) with operator faults.
+      for (let i = 0; i < 25; i++) {
+        t.arb.queue("verify", {
+          status: "ok",
+          data: { answer: "operator_fault" },
+        });
+        await t.send("/article", { "x-payment": pay() });
+      }
+      const q = pay();
+      t.arb.seed(q, { state: "unknown", binding: await bindingOf("/article") });
+      t.arb.script.verify = [];
+      const busy = await t.send("/article", { "x-payment": q });
+      expect(busy.status).toBe(402);
+      const bb = await bodyOf(busy);
+      expect(bb.accepts).toBeUndefined();
+      expect(bb.error).toMatch(/settlement is busy/);
+    });
+
+    it("F4 P-L1: this isolate's own already-settled memory enters the retry path at the lookup", async () => {
+      const h = make();
+      const p = pay();
+      expect((await h.send("/article", { "x-payment": p })).status).toBe(200);
+      const before = h.arb.calls.length;
+      const r = await h.send("/article", { "x-payment": p });
+      expect(h.arb.calls.slice(before).map((c) => c.op)).toEqual([
+        "lookup",
+        "retry-slot",
+      ]);
+      expect((await bodyOf(r)).error).toMatch(/already served/);
+    });
+
+    it("F4: a retry past validBefore on an unknown row is settle-unconfirmed, never expired", async () => {
+      const h = make();
+      const p = pay({ validBefore: nowS() - 10 });
+      h.arb.seed(p, { state: "unknown", binding: await bindingOf("/article") });
+      const r = await h.send("/article", { "x-payment": p });
+      expect(r.status).toBe(402);
+      const b = await bodyOf(r);
+      expect(b.accepts).toBeUndefined();
+      expect(b.error).toMatch(/do not sign a new payment/);
+    });
+
+    it("F4 P-L2: three retries answered 404 or 500 keep no slot; the payment is still served once", async () => {
+      let status = 404;
+      const h = make({ origin: () => new Response("x", { status }) });
+      const p = pay();
+      h.arb.seed(p, { state: "settled", binding: await bindingOf("/article") });
+      for (const s of [404, 500, 404]) {
+        status = s;
+        expect((await h.send("/article", { "x-payment": p })).status).toBe(s);
+      }
+      expect(h.arb.row(p)?.kept).toBe(0);
+      expect(h.arb.row(p)?.slots.size).toBe(0);
+      status = 200;
+      expect((await h.send("/article", { "x-payment": p })).status).toBe(200);
+      expect(h.arb.row(p)?.served).toBe(true);
+    });
+
+    it("Opus M2 on #25: the retry path's release never waits on the slot's return call", async () => {
+      const h = make();
+      const p = pay();
+      h.arb.seed(p, { state: "settled", binding: await bindingOf("/article") });
+      const inner = h.arb.client;
+      h.arb.client = (op, body) =>
+        op === "retry-slot" && body.action === "return"
+          ? new Promise(() => {}) // never answers
+          : inner(op, body);
+      const r = await Promise.race([
+        h.send("/article", { "x-payment": p }),
+        new Promise<"stuck">((res) => setTimeout(() => res("stuck"), 1000)),
+      ]);
+      expect(r).not.toBe("stuck");
+      expect((r as Response).status).toBe(200);
+      expect(h.arb.row(p)?.served).toBe(true);
+    });
+
+    it("Fable L5 on #25: an observer's rebuilt header holds no reservation while its take is unanswered", async () => {
+      const h = make();
+      const p = pay();
+      const first = await h.send("/article", {
+        "x-payment": p,
+        "fareseal-claim": CLAIM,
+      });
+      expect(first.status).toBe(200);
+      // A second, settled-unserved payment the agent will retry.
+      const q = pay();
+      h.arb.seed(q, {
+        state: "settled",
+        binding: await bindingOf("/article"),
+        claim: String(h.arb.ops("verify")[0]?.body.claim_hash),
+      });
+      const g = gate();
+      const inner = h.arb.client;
+      let held = false;
+      h.arb.client = async (op, body) => {
+        if (op === "retry-slot" && body.claim_hash === null && !held) {
+          held = true;
+          await g.wait;
+        }
+        return inner(op, body);
+      };
+      const observer = h.send("/article", { "x-payment": q }); // no claim
+      await new Promise((r) => setTimeout(r, 20));
+      const agentRetry = await h.send("/article", {
+        "x-payment": q,
+        "fareseal-claim": CLAIM,
+      });
+      expect(agentRetry.status).toBe(200);
+      g.open();
+      expect((await observer).status).toBe(402);
+    });
+
+    it("Fable L5 on #25: with no client IP and no verified key, mismatches share one anonymous throttle key", async () => {
+      const h = make();
+      for (let i = 0; i < 10; i++)
+        h.arb.queue("served", { status: "conflict" });
+      for (let i = 0; i < 10; i++) {
+        const p = pay();
+        h.arb.seed(p, { state: "settled", binding: await bindingOf("/x") });
+        await h.send("/article", { "x-payment": p });
+      }
+      const r = await h.send("/article", { "x-payment": pay() });
+      expect((await bodyOf(r)).error).toMatch(/settlement is busy/);
+      const withIp = await h.send("/article", {
+        "cf-connecting-ip": "203.0.113.9",
+        "x-payment": pay(),
+      });
+      expect(withIp.status).toBe(200);
     });
 
     it("E3 L1: request mismatches are throttled per client IP, never per payer", async () => {
@@ -811,18 +1019,11 @@ for (const [name, make] of ADAPTERS) {
   });
 }
 
+// Hono only, and why: the custom onError is a Hono app's own; the Pages
+// binding's verifyLocal is the package's verifyProof, never operator code;
+// makeArbiterClient is the client itself. Every other throw case runs on both
+// adapters in paid-faults.test.ts.
 describe("spec 187 (hono only)", () => {
-  it("F1(c): a handler throw is the origin's error: zero settles, no charge", async () => {
-    const h = honoHarness({
-      origin: () => {
-        throw new Error("origin bug");
-      },
-    });
-    const r = await h.send("/article", { "x-payment": pay() });
-    expect(r.status).toBe(500);
-    expect(h.arb.ops("settle")).toHaveLength(0);
-  });
-
   it("F1(c)/F5: an error handler that answers 200 while c.error is set is withheld: handler-error", async () => {
     const arb = new FakeArbiter();
     const app = new Hono();
@@ -831,7 +1032,11 @@ describe("spec 187 (hono only)", () => {
       fareseal({
         config: toml(),
         x402: { buildOffer, verifyProof, settles: true },
-        arbiter: { client: arb.client, verifyLocal: verifyProof },
+        arbiter: {
+          client: arb.client,
+          verifyLocal: verifyProof,
+          requestSignal: "fires-on-disconnect",
+        },
       }),
     );
     app.get("*", () => {
@@ -847,76 +1052,6 @@ describe("spec 187 (hono only)", () => {
     expect(arb.ops("settle")).toHaveLength(0);
   });
 
-  it("F2: a throw on the retry path before the lookup answers: settle-unconfirmed", async () => {
-    const h = honoHarness();
-    h.arb.queue("verify", { status: "ok", data: { answer: "unknown" } });
-    h.arb.queue("lookup", "throw");
-    const r = await h.send("/article", { "x-payment": pay() });
-    expect(r.status).toBe(402);
-    const b = await bodyOf(r);
-    expect(b.error).toMatch(/do not sign a new payment/);
-    expect(b.accepts).toBeUndefined();
-  });
-
-  it("F2: a throw on the retry path for a settled payment: retry-error, never the offer", async () => {
-    const h = honoHarness();
-    const p = pay();
-    const binding = await requestBinding(
-      requestBindingInputOf(`${SITE}/article`, "GET"),
-    );
-    h.arb.seed(p, { state: "settled", binding });
-    h.arb.queue("retry-slot", "throw");
-    const r = await h.send("/article", { "x-payment": p });
-    expect(r.status).toBe(402);
-    const b = await bodyOf(r);
-    expect(b.error).toMatch(/may have settled/);
-    expect(b.accepts).toBeUndefined();
-  });
-
-  it("E5: a run that throws after a take calls neither keep nor return", async () => {
-    const h = honoHarness();
-    const p = pay();
-    const binding = await requestBinding(
-      requestBindingInputOf(`${SITE}/article`, "GET"),
-    );
-    h.arb.seed(p, { state: "settled", binding });
-    h.arb.queue("served", "throw");
-    const r = await h.send("/article", { "x-payment": p });
-    expect(r.status).toBe(402);
-    expect((await bodyOf(r)).error).toMatch(/may have settled/);
-    const slotCalls = h.arb.ops("retry-slot").map((c) => c.body.action);
-    expect(slotCalls).toEqual(["take"]);
-    // The slot stays held until its lease converts it.
-    expect(h.arb.row(p)?.slots.size).toBe(1);
-  });
-
-  it("F2: a throw in the F0 verify call (before any settle) answers the offer", async () => {
-    const h = honoHarness();
-    h.arb.queue("verify", "throw");
-    const r = await h.send("/article", { "x-payment": pay() });
-    expect(r.status).toBe(402);
-    expect((await bodyOf(r)).accepts).toHaveLength(1);
-    expect(h.originCalls()).toBe(0);
-  });
-
-  it("F2: a throw while the settle is in flight is settle-unconfirmed", async () => {
-    const h = honoHarness();
-    h.arb.queue("settle", "throw");
-    const r = await h.send("/article", { "x-payment": pay() });
-    expect(r.status).toBe(402);
-    const b = await bodyOf(r);
-    expect(b.error).toMatch(/do not sign a new payment/);
-    expect(b.accepts).toBeUndefined();
-  });
-
-  it("F1(i): a throw after a settled answer (served CAS) still releases the body", async () => {
-    const h = honoHarness();
-    h.arb.queue("served", "throw");
-    const r = await h.send("/article", { "x-payment": pay() });
-    expect(r.status).toBe(200);
-    expect(await r.text()).toBe("paid content");
-  });
-
   it("F2: a verifyLocal that throws gives the normal offer, no handler, no settle", async () => {
     const arb = new FakeArbiter();
     const app = new Hono();
@@ -930,6 +1065,7 @@ describe("spec 187 (hono only)", () => {
           verifyLocal: () => {
             throw new Error("adapter bug");
           },
+          requestSignal: "fires-on-disconnect",
         },
       }),
     );
@@ -981,32 +1117,51 @@ describe("spec 187 (hono only)", () => {
     });
     expect(await notEnvelope("settle", {})).toEqual({ status: "error" });
   });
+});
 
-  it("F1(j): with no arbiter configured the flow is today's settle-then-serve", async () => {
-    const app = new Hono();
-    const order: string[] = [];
-    app.use(
-      fareseal({
-        config: toml(),
-        x402: {
-          buildOffer,
-          verifyProof: (xp, cfg, o) => {
-            order.push("verify+settle");
-            return { ...verifyProof(xp, cfg, o), transaction: TX_A };
-          },
-          settles: true,
-        },
-      }),
-    );
-    app.get("*", () => {
-      order.push("handler");
-      return new Response("content");
-    });
-    const r = await app.request(`${SITE}/article`, {
-      headers: { ...agent(), "x-payment": pay() },
-    });
-    expect(r.status).toBe(200);
-    expect(order).toEqual(["verify+settle", "handler"]);
+describe("spec 187 F2 (pages, the real client): a settle that times out", () => {
+  it("is settle-unconfirmed; when the tx lands, the retry resolves it at the lookup and is served once", async () => {
+    const h = pagesHarness();
+    const real = h.arb.fetch;
+    let timeouts = 0;
+    h.arb.fetch = async (url, init) => {
+      if (url.endsWith("/settle")) {
+        timeouts += 1;
+        // The row is written and the tx is pending; the answer never comes.
+        const body = JSON.parse(String(init?.body)) as {
+          payment: string;
+          request_binding: string;
+        };
+        h.arb.seed(body.payment, {
+          state: "unknown",
+          binding: body.request_binding,
+          lands: true,
+        });
+        throw new DOMException("The operation timed out.", "TimeoutError");
+      }
+      return real(url, init);
+    };
+    const p = pay();
+    const first = await h.send("/article", { "x-payment": p });
+    expect(timeouts).toBe(1);
+    expect(first.status).toBe(402);
+    const b = await bodyOf(first);
+    expect(b.accepts).toBeUndefined();
+    expect(b.error).toMatch(/do not sign a new payment/);
+    // The retry: this isolate remembers the unconfirmed settle, so it goes
+    // to the lookup, which resolves the row; then take, handler, served.
+    const before = h.arb.calls.length;
+    const retry = await h.send("/article", { "x-payment": p });
+    expect(retry.status).toBe(200);
+    expect(await retry.text()).toBe("paid content");
+    expect(h.arb.calls.slice(before).map((c) => c.op)).toEqual([
+      "lookup",
+      "retry-slot",
+      "served",
+      "retry-slot",
+    ]);
+    expect(timeouts).toBe(1);
+    expect(h.arb.row(p)?.served).toBe(true);
   });
 });
 
@@ -1016,7 +1171,7 @@ describe("spec 187 Pages broken state (II.6/II.7)", () => {
       config: () => {
         throw new ConfigError("bad toml");
       },
-      arbiter: { url: ARBITER_URL },
+      arbiter: { url: ARBITER_URL, requestSignal: "fires-on-disconnect" },
       fetch: async () => new Response("{}"),
     });
   const run = (path: string, headers: Record<string, string>) => {
@@ -1046,6 +1201,47 @@ describe("spec 187 Pages broken state (II.6/II.7)", () => {
         expect(r.status).toBe(503);
         expect(await r.text()).not.toBe("origin");
       }
+  });
+
+  it("Fable L3 on #25: Fareseal-Claim never reaches the origin on the broken-state /robots.txt path", async () => {
+    let seen: Request | undefined;
+    const request = new Request(`${SITE}/robots.txt`, {
+      headers: { ...agent(), "fareseal-claim": CLAIM },
+    });
+    const r = await broken()({
+      request,
+      env: {},
+      next: async (req?: Request) => {
+        // context.next() with no argument forwards the original request.
+        seen = req ?? request;
+        return new Response("origin");
+      },
+    });
+    expect(r.status).toBe(200);
+    expect(seen?.headers.get("fareseal-claim") ?? null).toBeNull();
+  });
+
+  it("Fable M3 on #25: arbiter mode without requestSignal refuses to start: a payment header gets 503, robots passes", async () => {
+    const mw = createPagesMiddleware({
+      config: toml(),
+      arbiter: { url: ARBITER_URL } as never,
+      fetch: async () => new Response("{}"),
+    });
+    const call = (path: string, headers: Record<string, string>) =>
+      mw({
+        request: new Request(`${SITE}${path}`, {
+          headers: { ...agent(), ...headers },
+        }),
+        env: { FARESEAL_SETTLE_TOKEN: "t" },
+        next: async () => new Response("origin"),
+      });
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect((await call("/article", { "x-payment": pay() })).status).toBe(503);
+    expect((await call("/robots.txt", { "x-payment": pay() })).status).toBe(
+      200,
+    );
+    await expect(call("/article", {})).rejects.toThrow(/requestSignal/);
+    err.mockRestore();
   });
 
   it("no payment header: the ConfigError still surfaces", async () => {

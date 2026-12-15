@@ -79,6 +79,17 @@ export interface ArbiterOptions {
   handlerBudgetMs?: number;
   /** Per-response hold cap, bytes (default 8 MiB, at most 32 MiB). */
   maxResponseBytes?: number;
+  /**
+   * The operator states that the runtime aborts the incoming request's
+   * `signal` when the client disconnects (spec 187 F4: an abort after the
+   * settle leaves `served` unset, so the agent's retry is served). Required:
+   * without it the flow refuses to start (fail closed), because a signal that
+   * never fires would mark `served` for a client that is gone (paid, never
+   * served). It fires on Node (@hono/node-server), Bun and Deno; on
+   * Cloudflare Workers and Pages only with the `enable_request_signal`
+   * compatibility flag, on by default from compatibility date 2026-11-17.
+   */
+  requestSignal: "fires-on-disconnect";
 }
 
 /**
@@ -819,6 +830,12 @@ interface RuleB {
   plan?: Plan;
   /** The origin's status and headers of a held 2xx (to release on a late throw). */
   held?: { status: number; headers: Headers };
+  /**
+   * Sets the payment-response header on the origin's answer of a request
+   * settled before its handler (today's flow, or a non-GET in arbiter mode).
+   * Rule B calls it after running the origin itself (H1 on #25).
+   */
+  stamp?: () => void;
 }
 
 /**
@@ -908,6 +925,22 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
     return undefined;
   };
   // Spec 187 settle after serve: on only with an arbiter, toll mode and x402.
+  // Fable M3 / Opus L4 on #25: no abort-based `served` decision on a runtime
+  // whose request signal may never fire. Refused at startup, not per request.
+  if (
+    options.arbiter &&
+    (options.arbiter as { requestSignal?: unknown }).requestSignal !==
+      "fires-on-disconnect"
+  )
+    throw new Error(
+      'arbiter mode needs arbiter.requestSignal: "fires-on-disconnect" (Workers/Pages: the enable_request_signal compatibility flag, default from 2026-11-17)',
+    );
+  // Fable L5 on #25: the mismatch throttle keys on the client; without a
+  // client IP an anonymous observer shares one isolate-wide key.
+  if (options.arbiter && options.clientIp === undefined)
+    console.warn(
+      "fareseal: arbiter mode without options.clientIp: request mismatches from anonymous clients share one throttle key",
+    );
   const flow =
     options.arbiter && options.x402 && cfg.toll.x402.enabled
       ? new PaidFlow({
@@ -1030,8 +1063,23 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
         err,
       );
     }
+    // Fable M2 on #25: 204, 205 and 304 carry no body; a Response refuses
+    // one. The origin's status and headers survive either way.
+    const nullBody =
+      held.status === 204 || held.status === 205 || held.status === 304;
+    let out: Response;
+    try {
+      out = new Response(nullBody ? null : body, {
+        status: held.status,
+        headers,
+      });
+    } catch (err) {
+      if (flow) flow.counters.afterSettleFaults += 1;
+      console.error("fareseal: rebuilding the released response failed:", err);
+      out = new Response(nullBody ? null : body, { status: held.status });
+    }
     c.res = undefined;
-    c.res = new Response(body, { status: held.status, headers });
+    c.res = out;
   };
 
   const offerResponse = (
@@ -1251,6 +1299,39 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
     const nowS = options.nowS?.();
     // The verify result for this request, kept for X-PAYMENT-RESPONSE.
     let payment: X402VerifyResult | undefined;
+    rb.stamp = () => {
+      try {
+        // x402 v1 settlement receipt. A local-only verifier has no on-chain
+        // transaction, so `transaction` is "" there.
+        if (payment?.ok && via === "v2" && v2)
+          // x402 v2 test mode: the receipt where a v2 buyer reads it.
+          c.header(
+            "payment-response",
+            v2.paymentResponseHeader(cfg, {
+              transaction: payment.transaction ?? "",
+              payer: payment.payer,
+            }),
+          );
+        else if (payment?.ok)
+          c.header(
+            "x-payment-response",
+            btoa(
+              JSON.stringify({
+                success: true,
+                transaction: payment.transaction ?? "",
+                network: cfg.toll.x402.network,
+                payer: payment.payer,
+              }),
+            ),
+          );
+      } catch (err) {
+        if (flow) flow.counters.afterSettleFaults += 1;
+        console.error(
+          "fareseal: payment-response header failed after settle:",
+          err,
+        );
+      }
+    };
     // Spending deps only in toll mode: observe must never mutate voucher
     // state or burn replay counts.
     const spendDeps: Partial<PipelineDeps> =
@@ -1317,6 +1398,10 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
                       );
                       if (r.kind === "refuse") {
                         payment = { ok: false, payer: null, reason: r.reason };
+                        // Opus M1 on #25: answered error-only here, so these
+                        // never count as a declined offer (no maze, II.5).
+                        if (ARBITER_ERROR_ONLY.has(r.reason))
+                          return { ...payment, noOffer: true };
                         return payment;
                       }
                       rb.plan = r.plan;
@@ -1345,6 +1430,10 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
                       if (x402.settles) rb.phase.v = "doubt";
                       throw err;
                     }
+                    // H1 on #25: a settling verifier's ok is the point of no
+                    // return. From here a throw serves the origin (as main
+                    // did), never the offer to a payer who has paid.
+                    if (x402.settles && payment.ok) rb.phase.v = "released";
                     // Test mode: name the header the payer actually sent
                     // (Opus O3). Off, `malformed` keeps its v1 meaning.
                     if (v2 && payment.reason === "malformed") {
@@ -1550,36 +1639,7 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
       if (decision.reason === "paid") rb.phase.v = "released";
       await next();
       // From here nothing Fareseal does may withhold the response.
-      try {
-        // x402 v1 settlement receipt. A local-only verifier has no on-chain
-        // transaction, so `transaction` is "" there.
-        if (decision.reason === "paid" && payment?.ok && via === "v2" && v2)
-          // x402 v2 test mode: the receipt where a v2 buyer reads it.
-          c.header(
-            "payment-response",
-            v2.paymentResponseHeader(cfg, {
-              transaction: payment.transaction ?? "",
-              payer: payment.payer,
-            }),
-          );
-        else if (decision.reason === "paid" && payment?.ok)
-          c.header(
-            "x-payment-response",
-            btoa(
-              JSON.stringify({
-                success: true,
-                transaction: payment.transaction ?? "",
-                network: cfg.toll.x402.network,
-                payer: payment.payer,
-              }),
-            ),
-          );
-      } catch (err) {
-        console.error(
-          "fareseal: payment-response header failed after settle:",
-          err,
-        );
-      }
+      if (decision.reason === "paid") rb.stamp?.();
       return;
     }
     if (decision.action === "offer")
@@ -1598,6 +1658,16 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
       return c.redirect(`${cfg.maze.prefix}/`, 302);
     }
     return offerResponse(c, buildOfferBody(cfg), payment);
+  };
+
+  /** /robots.txt or a configured free path, from the URL and config only. */
+  const freePathOf = (c: Context): boolean => {
+    try {
+      const path = new URL(c.req.url).pathname;
+      return path === "/robots.txt" || isFreePath(path, cfg.free_paths);
+    } catch {
+      return false;
+    }
   };
 
   /**
@@ -1667,22 +1737,52 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
   // origin bytes from a Fareseal throw (ruleB above).
   return async (c, next) => {
     let passed = false;
+    // Fable L2 on #25: a throw out of the origin itself (Hono hands Error
+    // throws to onError; anything else propagates) stays the origin's, as on
+    // main, paid request or not.
+    let originThrew = false;
     const rb: RuleB = { phase: { v: "fresh" }, passedEarly: false };
     const once = () => {
       passed = true;
       // E3 / Fable N1: Fareseal-Claim never reaches the origin, on any
       // request. Every origin call goes through here.
       c.req.raw = withoutHeaders(c.req.raw, [CLAIM_HEADER]);
-      return next();
+      return next().catch((err: unknown) => {
+        originThrew = true;
+        throw err;
+      });
     };
     try {
       return await handler(c, once, rb);
     } catch (err) {
-      if (!paymentHeaderSent(c) || rb.passedEarly) {
+      if (originThrew) {
+        // F1(c): nothing settled on a deferred plan; its slot and
+        // reservation go back.
+        if (flow && rb.plan && rb.phase.v !== "released") {
+          const work = flow.abandon(rb.plan).catch(() => {});
+          try {
+            waitUntilOf(c)?.(work);
+          } catch {
+            // the abandon still runs; only its keep-alive is lost
+          }
+        }
+        throw err;
+      }
+      // Fable M1 on #25 (II.7): /robots.txt and the configured free paths
+      // need no state to recognise, so a throw there serves the site as
+      // today, payment header or not.
+      if (!paymentHeaderSent(c) || rb.passedEarly || freePathOf(c)) {
         if (passed) throw err;
         return once();
       }
       console.error("fareseal: fail closed on a paid request (Rule B):", err);
+      if (rb.phase.v === "released" && !passed && rb.held === undefined) {
+        // H1 on #25: settled before the handler, and the origin has not run:
+        // run it now (once), as main did. Never the offer, never an empty 200.
+        await once();
+        rb.stamp?.();
+        return;
+      }
       const out = ruleB(c, rb);
       c.res = undefined;
       c.res = out;
