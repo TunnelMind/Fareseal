@@ -2,7 +2,7 @@
 
 Tollbooth was renamed Fareseal on 2026-11-10.
 
-## 2.3.0 — Unreleased
+## 2.3.0 — first npm release (date set by the bump commit)
 
 - x402 v2 TEST MODE (`[toll.x402] v2_test_mode = true`, refused on any network but `base-sepolia`; default off; with it off nothing on the payment path changes, and the only difference is the arrival reading's `payment-signature` row, "not read"): each offer 402 also carries a base64 `payment-required` header (x402 v2 `PaymentRequired`: `x402Version: 2`, `resource`, `accepts[]` with CAIP-2 `eip155:84532` and `amount`); a `payment-signature` header is accepted as the payment, checked against the offer and settled through the unchanged settle route as the v1 `X-PAYMENT` value carrying the same signed authorization; a v2 payer's 200 carries `payment-response` instead of `x-payment-response`. Both payment headers on one request is an error-only 402 (`{"x402Version":1,"error":"send one payment header (X-PAYMENT or PAYMENT-SIGNATURE), not both"}`, no `accepts`, no `payment-required`). A malformed v2 payment of any kind (including characters above U+00FF) is a 402, never a pass. The arrival reading gains a `payment-signature` row in every mode: presence only in test mode, "not read" (`present: false`) otherwise. Setting test mode with `toll.x402.enabled = false` logs a startup warning. See docs/x402-v2-cloudflare-diff.md.
 - The site vendored 514bb79 as 2.2.0; 2.3.0 marks this payment-path refresh.
