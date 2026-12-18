@@ -27,6 +27,15 @@ settling verifier sets it on a held repeat (`not-yet-valid-held`) only, so
 there the header is on the held 402 and on no other response: not the first
 `authorization not yet valid` 402, not `settle-throttled`, not any other 402.
 
+`X402VerifyResult.settleSent?: boolean` (spec 187 F10) lets a settling
+`verifyProof` say that its `settle-unconfirmed` or `no-transaction-id` came
+from a settle call this request itself sent, so the money may have moved.
+The request is then left out of the per-key stats, as a settle in doubt
+after serve is. Leave it unset on an answer from memory (a payment sent
+again): that refusal is counted under the sender's key.
+`@tunnelmindai/fareseal-cloudflare`'s settling verifier sets it on its own
+settle's unconfirmed and no-transaction-id answers only.
+
 Part of [Fareseal](https://github.com/TunnelMind/Fareseal) - pay the toll or meet
 the maze: self-hosted middleware that offers crawlers paid access, passes
 humans untouched, and leaves offline-verifiable conduct receipts. The

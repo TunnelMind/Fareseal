@@ -102,6 +102,11 @@ it("F10: the docs say what a paid pass publishes", () => {
     // Opus delta M1 on #28: only a definite refusal counts as unpaid.
     "settle refused with a definite answer",
     "A pass whose payment settled, now\n  or on an earlier request it retries, or whose settle is in doubt, is never\n  counted, even if its body is withheld.",
+    // Opus L1, final pass on #28: a refusal before the handler is counted.
+    "A request refused before its handler runs (for example a payment already\n  served, a nonce already used, or a retry over its limit) is counted as an\n  unpaid request, whatever payment it carries: not counting it would let a\n  key hide its requests behind a payment that is already spent. One refusal\n  is not counted: where the settle is sent before the handler\n  (settle-then-serve, and every method but GET with an arbiter) and this\n  request's own settle answers that it cannot confirm it, the payment may\n  have gone through, so the request is left out, as a settle in doubt after\n  serve is. The same answer given from memory or a lookup, to a payment sent\n  again, is counted. A verifier that throws instead is answered by Rule B\n  before anything is counted, so that request is not counted either.",
+    // Fable M1 on #29: the residual a resend leaves.
+    "**A resend of a payment.**",
+    "A request that carries a payment and is refused before its handler is\n  counted under its key, with its path, in that minute's snapshot. So an\n  agent that sends a payment again (after a lost answer, a settle in doubt,\n  or because the 402 said the same payment may be retried) shows its key\n  active in the minute of that payment, even if it never asked before\n  paying. Only the sender's own key or user agent is counted: someone else\n  resending the payment is counted as themselves.",
   ])
     expect(doc).toContain(point);
 });

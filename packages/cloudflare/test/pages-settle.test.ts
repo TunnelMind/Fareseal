@@ -218,13 +218,20 @@ describe("createPagesMiddleware — settle-then-serve", () => {
       );
       const cfg = parseConfig(toml());
       const xp = freshPayment();
+      // This request's own settle answered it (Fable M2 on #29): flagged.
+      expect(await verify(xp, cfg)).toEqual({
+        ok: false,
+        payer: null,
+        reason: "no-transaction-id",
+        settleSent: true,
+      });
+      // Remembered: the same payment is never settled twice. The resend is
+      // answered from memory, so it carries no settleSent (it is counted).
       expect(await verify(xp, cfg)).toEqual({
         ok: false,
         payer: null,
         reason: "no-transaction-id",
       });
-      // Remembered: the same payment is never settled twice.
-      expect((await verify(xp, cfg)).reason).toBe("no-transaction-id");
       expect(b.settles.length).toBe(1);
       // Not counted: fresh nonces from the same payer never hit a cooldown.
       for (let i = 0; i < 4; i++) await verify(freshPayment(), cfg);
@@ -1574,6 +1581,7 @@ describe("makeSettlingVerify — FR-001 classifier table (T005)", () => {
           ok: false,
           payer: null,
           reason: "no-transaction-id",
+          settleSent: true,
         });
         const r = await settlingMw()(
           ctx(
@@ -3131,6 +3139,7 @@ describe("per-payer in-flight settles are reserved (spec 006 T004, R-O1)", () =>
         ok: false,
         payer: null,
         reason: "settle-unconfirmed",
+        settleSent: true,
       });
     // The native signal, and what it rejects with.
     expect(signals.length).toBe(2);
