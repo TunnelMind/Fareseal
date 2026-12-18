@@ -240,6 +240,17 @@ describe("arrivalReading", () => {
     ).toBe(LEDGER);
   });
 
+  // Spec 187 F10 H2, snapshot option (b) (Josh 2026-12-18): a paid or
+  // voucher pass is not kept, keyed or not, so no snapshot counts it.
+  it("F10 H2: a paid or voucher pass is not kept", () => {
+    const agent = { kind: "agent", agentKey: "k" } as const;
+    for (const reason of ["paid", "voucher"])
+      for (const identity of [agent, anon.identity, null])
+        expect(keptFor({ reason, identity })).toBe("no");
+    // An unpaid request from the same key still is.
+    expect(keptFor({ identity: agent })).toBe(LEDGER);
+  });
+
   it("says what every kept describes", () => {
     expect(arrivalReading(curl, anon).kept_scope).toBe(
       "an ordinary request like this one; this arrival request itself is never recorded",

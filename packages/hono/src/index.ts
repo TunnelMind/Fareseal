@@ -1626,13 +1626,22 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
           agentKey === null || paidPass
             ? undefined
             : ledger.usableState(agentKey);
-        const window = state
-          ? {
-              count: Math.max(state.offersInWindow, 1),
-              windowStartS: Math.floor(state.windowStart / 1000),
-              windowEndS: nowSec,
-            }
-          : { count: 1, windowStartS: nowSec, windowEndS: nowSec };
+        // Spec 187 F10 H1 (Josh 2026-12-18): the window opens at the key's
+        // first unpaid offer, never at a paid second, so a later keyed
+        // receipt cannot be lined up with the PASS_PAID of that second. No
+        // offer since a payment: the window is this request's own second.
+        const startMs =
+          state && agentKey !== null
+            ? ledger.receiptWindowStart(agentKey)
+            : undefined;
+        const window =
+          state && startMs !== undefined
+            ? {
+                count: Math.max(state.offersInWindow, 1),
+                windowStartS: Math.floor(startMs / 1000),
+                windowEndS: nowSec,
+              }
+            : { count: 1, windowStartS: nowSec, windowEndS: nowSec };
         const facts = receiptFactsFor(
           decision,
           { userAgent: req.userAgent, path: req.path.slice(0, PATH_MAX) },

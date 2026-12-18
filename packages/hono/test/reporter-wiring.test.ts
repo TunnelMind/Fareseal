@@ -338,20 +338,198 @@ describe("receipt emission wiring", () => {
     }
   }, 15_000);
 
-  // H1 (Fable on #28), OPEN: Josh is deciding. This pins TODAY's behaviour,
-  // not a wanted one. recordPaid restarts the key's offer window at the paid
-  // pass, and the key's next TOLL_IGNORED publishes that second as its
-  // window_start beside its agent_key. A reader can then line it up with
-  // the PASS_PAID of the same second, and so join the key to the payment.
-  // If Josh takes the fix, this test changes with it, on purpose.
-  it("F10 H1 (open): a later keyed TOLL_IGNORED carries the paid second as window_start", async () => {
-    const { app, agent, reporter, batches, clock } = await setup();
-    const asAgent = async (extra: Record<string, string> = {}) => {
+  // Spec 187 F10 H1 (Fable on #28; Josh 2026-12-18, "Approve all three"):
+  // after a paid pass, the key's next keyed receipt opens its window at the
+  // key's first unpaid request, never at the paid second, so it cannot be
+  // lined up with the PASS_PAID of that second.
+  describe("F10 H1: a later keyed receipt never carries the paid second", () => {
+    const keyedHeaders = async (
+      agent: Awaited<ReturnType<typeof makeAgent>>,
+      createdS: number,
+      extra: Record<string, string> = {},
+    ) => {
       const wba = await signedRequest(agent, {
-        created: clock.now,
-        expires: clock.now + 60,
+        created: createdS,
+        expires: createdS + 60,
       });
-      return app.request("http://example.com/article", {
+      return {
+        "user-agent": "PayingBot/2.0",
+        accept: "*/*",
+        signature: wba.signature,
+        "signature-input": wba.signatureInput,
+        "signature-agent": wba.signatureAgent,
+        ...extra,
+      };
+    };
+    const iso = (s: number) => new Date(s * 1000).toISOString();
+
+    it("TOLL_IGNORED after a payment opens at the first unpaid offer (frozen clock)", async () => {
+      const { app, agent, reporter, batches, clock } = await setup();
+      const get = async (extra: Record<string, string> = {}) =>
+        app.request("http://example.com/article", {
+          headers: await keyedHeaders(agent, clock.now, extra),
+        });
+      clock.now = NOW + 30;
+      expect((await get({ "x-payment": validPayment() })).status).toBe(200);
+      // Unpaid requests 70 s on, inside toll.window (10 m), until the grace
+      // runs out and the key's TOLL_IGNORED is emitted.
+      for (let i = 0; i < 5; i++) {
+        clock.now = NOW + 100 + 10 * i;
+        await get();
+      }
+      await vi.waitFor(() => expect(reporter.queued).toBeGreaterThanOrEqual(2));
+      await reporter.flush();
+      const all = batches.flat();
+      const paid = all.find((r) => r.type === "PASS_PAID");
+      const ignored = all.find((r) => r.type === "TOLL_IGNORED");
+      if (!paid || !ignored) throw new Error("missing receipt");
+      expect(paid.window_start).toBe(iso(NOW + 30));
+      expect(ignored.agent_key).toBe(agent.jwk.x);
+      // The first unpaid offer after the payment, not the paid second.
+      expect(ignored.window_start).toBe(iso(NOW + 100));
+      for (const t of [ignored.window_start, ignored.window_end])
+        expect([paid.window_start, paid.window_end]).not.toContain(t);
+    });
+
+    it("VOUCHER_MISMATCH right after a payment is dated from its own request", async () => {
+      const { app, site, agent, reporter, batches, clock } = await setup();
+      const other = await makeAgent();
+      clock.now = NOW + 30;
+      const r1 = await app.request("http://example.com/article", {
+        headers: await keyedHeaders(agent, clock.now, {
+          "x-payment": validPayment(),
+        }),
+      });
+      expect(r1.status).toBe(200);
+      clock.now = NOW + 45;
+      const stolen = await mintVoucher(
+        {
+          agentKey: other.jwk.x,
+          credits: 1,
+          expiresS: clock.now + 3600,
+          nowS: clock.now,
+        },
+        site.secret,
+      );
+      const r2 = await app.request("http://example.com/article", {
+        headers: await keyedHeaders(agent, clock.now, {
+          "fareseal-voucher": stolen,
+        }),
+      });
+      expect(r2.status).toBe(403);
+      await vi.waitFor(() => expect(reporter.queued).toBe(2));
+      await reporter.flush();
+      const mismatch = batches
+        .flat()
+        .find((r) => r.type === "VOUCHER_MISMATCH");
+      if (!mismatch) throw new Error("no VOUCHER_MISMATCH");
+      expect(mismatch).toMatchObject({
+        agent_key: agent.jwk.x,
+        count: 1,
+        window_start: iso(NOW + 45),
+        window_end: iso(NOW + 45),
+      });
+    });
+
+    it("real clock: the TOLL_IGNORED after a payment does not start at the paid second", async () => {
+      const secret = generateSecretKey();
+      const site: SiteKeyPair = { secret, pub: await publicKeyOf(secret) };
+      const batches: Receipt[][] = [];
+      const reporter = new ReceiptReporter({
+        url: "https://log.test/ingest",
+        autoFlush: false,
+        fetchFn: (async (_url: RequestInfo | URL, init?: RequestInit) => {
+          batches.push(
+            (JSON.parse(init?.body as string) as { receipts: Receipt[] })
+              .receipts,
+          );
+          return new Response("", { status: 200 });
+        }) as typeof fetch,
+      });
+      const agent = await makeAgent();
+      const app = new Hono();
+      app.use(
+        fareseal({
+          config: CFG,
+          siteKeys: site,
+          reporter,
+          x402: { buildOffer, verifyProof },
+          fetchDirectory: dirWith(agent.jwk),
+          // no nowS: the real clock
+        }),
+      );
+      app.get("*", (c) => c.text("content"));
+      const realNow = () => Math.floor(Date.now() / 1000);
+      const get = async (extra: Record<string, string> = {}) =>
+        app.request("http://example.com/article", {
+          headers: await keyedHeaders(agent, realNow(), extra),
+        });
+      const auth = makeAuth({
+        nonce: `0x${"f1".repeat(32)}`,
+        validBefore: String(realNow() + 120),
+      });
+      expect(
+        (await get({ "x-payment": payment(auth, signAuth(auth)) })).status,
+      ).toBe(200);
+      // Into the next second, then unpaid until the grace runs out.
+      await new Promise((r) => setTimeout(r, 1100));
+      for (let i = 0; i < 5; i++) await get();
+      await vi.waitFor(() => expect(reporter.queued).toBeGreaterThanOrEqual(2));
+      await reporter.flush();
+      const all = batches.flat();
+      const paid = all.find((r) => r.type === "PASS_PAID");
+      const ignored = all.find((r) => r.type === "TOLL_IGNORED");
+      if (!paid || !ignored) throw new Error("missing receipt");
+      expect(ignored.agent_key).toBe(agent.jwk.x);
+      expect(ignored.window_start).not.toBe(paid.window_start);
+      expect(Date.parse(ignored.window_start)).toBeGreaterThan(
+        Date.parse(paid.window_end),
+      );
+    }, 15_000);
+
+    it("unpaid-only traffic: the window still opens at the first offer", async () => {
+      const { app, agent, reporter, batches, clock } = await setup();
+      for (let i = 0; i < 5; i++) {
+        clock.now = NOW + 10 * i;
+        await app.request("http://example.com/article", {
+          headers: await keyedHeaders(agent, clock.now),
+        });
+      }
+      await vi.waitFor(() => expect(reporter.queued).toBeGreaterThanOrEqual(1));
+      await reporter.flush();
+      const ignored = batches.flat().find((r) => r.type === "TOLL_IGNORED");
+      if (!ignored) throw new Error("no TOLL_IGNORED");
+      expect(ignored.window_start).toBe(iso(NOW));
+      expect(ignored.count).toBeGreaterThanOrEqual(3);
+    });
+  });
+
+  // Spec 187 F10 H2, snapshot option (b): the operator report the snapshots
+  // are built from never counts a paid or voucher pass, keyed or not.
+  it("F10 H2: paid and voucher passes add nothing to the per-key report", async () => {
+    const secret = generateSecretKey();
+    const site: SiteKeyPair = { secret, pub: await publicKeyOf(secret) };
+    const agent = await makeAgent();
+    const payOnly = await makeAgent();
+    const app = new Hono();
+    app.use(
+      fareseal({
+        // report_token is top-level: it goes before the [toll.x402] table.
+        config: CFG.replace("[toll.x402]", 'report_token = "t"\n[toll.x402]'),
+        siteKeys: site,
+        x402: { buildOffer, verifyProof },
+        fetchDirectory: dirWith(agent.jwk, payOnly.jwk),
+        nowS: () => NOW,
+      }),
+    );
+    app.get("*", (c) => c.text("content"));
+    const as = async (
+      who: Awaited<ReturnType<typeof makeAgent>>,
+      path: string,
+      extra: Record<string, string> = {},
+    ) => {
+      const wba = await signedRequest(who, { expires: NOW + 60 });
+      return app.request(`http://example.com${path}`, {
         headers: {
           "user-agent": "PayingBot/2.0",
           accept: "*/*",
@@ -362,27 +540,46 @@ describe("receipt emission wiring", () => {
         },
       });
     };
-    const iso = (s: number) => new Date(s * 1000).toISOString();
+    const report = async () =>
+      (
+        (await (
+          await app.request("http://example.com/_fareseal/report", {
+            headers: { authorization: "Bearer t" },
+          })
+        ).json()) as {
+          agents: { key: string; requests: number; paths: string[] }[];
+        }
+      ).agents;
 
-    clock.now = NOW + 30;
-    expect((await asAgent({ "x-payment": validPayment() })).status).toBe(200);
-    // Unpaid requests 70 s on, inside toll.window (10 m), until the grace
-    // runs out and the key's TOLL_IGNORED is emitted.
-    for (let i = 0; i < 5; i++) {
-      clock.now = NOW + 100 + 10 * i;
-      await asAgent();
-    }
-    await vi.waitFor(() => expect(reporter.queued).toBeGreaterThanOrEqual(2));
-    await reporter.flush();
-    const all = batches.flat();
-    const paid = all.find((r) => r.type === "PASS_PAID");
-    const ignored = all.find((r) => r.type === "TOLL_IGNORED");
-    if (!paid || !ignored) throw new Error("missing receipt");
-    expect(paid.agent_key).toBeNull();
-    expect(paid.window_start).toBe(iso(NOW + 30));
-    // Today: the keyed receipt names the key and starts at the paid second.
-    expect(ignored.agent_key).toBe(agent.jwk.x);
-    expect(ignored.window_start).toBe(paid.window_start);
+    expect((await as(agent, "/article")).status).toBe(402);
+    const before = await report();
+    expect(before).toEqual([
+      expect.objectContaining({
+        key: agent.jwk.x,
+        requests: 1,
+        paths: ["/article"],
+      }),
+    ]);
+    // The same key pays (x402), then spends a voucher: nothing changes.
+    expect(
+      (await as(agent, "/paid", { "x-payment": validPayment() })).status,
+    ).toBe(200);
+    const voucher = await mintVoucher(
+      { agentKey: agent.jwk.x, credits: 2, expiresS: NOW + 3600, nowS: NOW },
+      secret,
+    );
+    expect(
+      (await as(agent, "/voucher", { "fareseal-voucher": voucher })).status,
+    ).toBe(200);
+    // A key whose only request is a voucher pass has no entry.
+    const theirs = await mintVoucher(
+      { agentKey: payOnly.jwk.x, credits: 2, expiresS: NOW + 3600, nowS: NOW },
+      secret,
+    );
+    expect(
+      (await as(payOnly, "/article", { "fareseal-voucher": theirs })).status,
+    ).toBe(200);
+    expect(await report()).toEqual(before);
   });
 
   // R005: a held early-payment repeat writes a ledger entry with no offer

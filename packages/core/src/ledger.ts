@@ -22,6 +22,14 @@ export class OfferLedger {
   // OfferState (its exported shape is fixed by the spec's row T1); keyed by
   // the entry itself, so it goes when the entry is evicted.
   private readonly heldStart = new WeakMap<OfferState, number>();
+  // Spec 187 F10 H1 (Josh 2026-12-18): when the first unpaid offer of the
+  // current window arrived, for the signed receipt only. For a key that has
+  // never paid it always equals windowStart. After a payment windowStart is
+  // the paid second (it keeps driving `exhausted`, so the maze and the grace
+  // are unchanged), but a receipt that dated itself from it would put the
+  // paid second beside the agent key. recordPaid clears this; the next offer
+  // sets it again.
+  private readonly offerStart = new WeakMap<OfferState, number>();
 
   constructor(private readonly maxEntries: number) {}
 
@@ -74,6 +82,7 @@ export class OfferLedger {
     if (OfferLedger.heldOnly(state)) state.windowStart = nowMs;
     state.offersSent += 1;
     this.roll(state, nowMs, windowMs);
+    if (state.offersInWindow === 0) this.offerStart.set(state, nowMs);
     state.offersInWindow += 1;
     return state;
   }
@@ -112,6 +121,7 @@ export class OfferLedger {
     state.offersInWindow = 0;
     state.heldInWindow = 0;
     this.heldStart.delete(state);
+    this.offerStart.delete(state);
     state.windowStart = nowMs;
   }
 
@@ -144,6 +154,17 @@ export class OfferLedger {
   usableState(key: string): OfferState | undefined {
     const state = this.map.get(key);
     return state && !OfferLedger.heldOnly(state) ? state : undefined;
+  }
+
+  /**
+   * Spec 187 F10 H1: when a signed receipt's window starts, in ms: the first
+   * unpaid offer of the current window, never a paid second. Undefined when
+   * there is none (no usable entry, or no offer since the last payment): the
+   * receipt then dates itself from its own request.
+   */
+  receiptWindowStart(key: string): number | undefined {
+    const state = this.usableState(key);
+    return state === undefined ? undefined : this.offerStart.get(state);
   }
 
   get size(): number {
