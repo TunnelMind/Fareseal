@@ -88,6 +88,10 @@ it("F10: the docs say what a paid pass publishes", () => {
     // the unpaid request before a payment, L2).
     "Later keyed receipts (fixed)",
     "never at the paid second",
+    // Fable r2 N1 and N2: the maze ends one window after the first unpaid
+    // request for every key; SPOOF alone is unchanged.
+    "the maze now ends one toll window after the first\n  unpaid request for every key",
+    "`SPOOF` is unchanged. `TOLL_IGNORED` and `VOUCHER_MISMATCH` change only as\ndescribed below, for a key that has paid.",
     "Signed traffic snapshots (fixed)",
     "A\n  paid or voucher pass is no longer counted there",
     "(the per-key agent\n  record, the raw signed export and per-user-agent stats)",

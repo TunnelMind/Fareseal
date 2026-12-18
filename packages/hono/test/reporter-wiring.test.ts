@@ -487,6 +487,68 @@ describe("receipt emission wiring", () => {
       );
     }, 15_000);
 
+    // Fable N1 (r2 on #28), option A: a key that paid is treated exactly as
+    // a key that never paid once it sends unpaid requests. Its maze ends one
+    // toll window after its first unpaid request, not after the payment, so
+    // the end of a TOLL_IGNORED run cannot give the paid second.
+    it("N1: a paid key and a never-paid key publish the same keyed receipts", async () => {
+      const { app, agent, reporter, batches, clock } = await setup();
+      const never = await makeAgent();
+      // setup() trusts only `agent`; a second app shares nothing with the
+      // first, so give the never-paid key its own identical one.
+      const two = await setup();
+      const neverApp = new Hono();
+      neverApp.use(
+        fareseal({
+          config: CFG,
+          siteKeys: two.site,
+          reporter: two.reporter,
+          x402: { buildOffer, verifyProof },
+          fetchDirectory: dirWith(never.jwk),
+          nowS: () => clock.now,
+        }),
+      );
+      neverApp.get("*", (c) => c.text("content"));
+      const send = async (
+        target: Hono,
+        who: Awaited<ReturnType<typeof makeAgent>>,
+        extra: Record<string, string> = {},
+      ) =>
+        target.request("http://example.com/article", {
+          headers: await keyedHeaders(who, clock.now, extra),
+        });
+
+      clock.now = NOW + 30;
+      expect(
+        (await send(app, agent, { "x-payment": validPayment() })).status,
+      ).toBe(200);
+      // The same unpaid requests from +100 s, every 20 s, past two windows
+      // of 10 m.
+      for (let t = NOW + 100; t <= NOW + 1400; t += 20) {
+        clock.now = t;
+        await send(app, agent);
+        await send(neverApp, never);
+      }
+      // Receipts are signed in the background: let the last ones land.
+      await new Promise((r) => setTimeout(r, 50));
+      await reporter.flush();
+      await two.reporter.flush();
+      const shape = (rs: Receipt[]) =>
+        rs
+          .filter((r) => r.type === "TOLL_IGNORED")
+          .map((r) => [r.window_start, r.window_end, r.count]);
+      const paidKey = shape(batches.flat());
+      const neverKey = shape(two.batches.flat());
+      expect(paidKey.length).toBeGreaterThan(10);
+      expect(paidKey).toEqual(neverKey);
+      // And no keyed receipt carries the paid second.
+      const paidIso = iso(NOW + 30);
+      for (const [start, end] of paidKey) {
+        expect(start).not.toBe(paidIso);
+        expect(end).not.toBe(paidIso);
+      }
+    });
+
     it("unpaid-only traffic: the window still opens at the first offer", async () => {
       const { app, agent, reporter, batches, clock } = await setup();
       for (let i = 0; i < 5; i++) {

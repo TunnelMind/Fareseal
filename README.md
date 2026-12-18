@@ -24,7 +24,7 @@ No hosted service. No database. No telemetry. MIT.
 | 4 | forged signature | maze |
 | 5 | valid voucher | pass, re-signed voucher with one credit less |
 | 6 | valid x402 payment | pass |
-| 7 | ignored ≥ `offer_grace` offers in the window | maze (a later payment un-mazes: the exit is always open) |
+| 7 | ignored ≥ `offer_grace` offers in the window | maze (a later payment un-mazes: the exit is always open; after it, the window opens again at the next unpaid request, so the maze ends one `toll.window` after that request, as for any key) |
 | 8 | otherwise | `402` with a machine-readable offer |
 
 The offer always precedes the consequence, and a human is never tolled — a

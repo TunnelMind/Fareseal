@@ -209,7 +209,7 @@ describe("D-3 offer ledger", () => {
     expect(ledger.receiptWindowStart("k")).toBe(4000); // rolled at 4000
   });
 
-  it("F10 H1: after a payment it is the next unpaid offer; the maze is unchanged", () => {
+  it("F10 H1 + N1: after a payment the window, receipt and maze alike, opens at the next unpaid offer", () => {
     const ledger = new OfferLedger(10);
     ledger.recordOffer("k", 0, 1000);
     ledger.recordPaid("k", 300);
@@ -218,9 +218,12 @@ describe("D-3 offer ledger", () => {
     ledger.recordOffer("k", 700, 1000);
     ledger.recordOffer("k", 800, 1000);
     expect(ledger.receiptWindowStart("k")).toBe(700);
-    // The toll window itself still opened at the payment (grace unchanged).
-    expect(ledger.get("k")?.windowStart).toBe(300);
+    // Fable N1: the toll window opens there too, not at the payment, so the
+    // maze ends one window after the first unpaid offer, as for a key that
+    // never paid.
+    expect(ledger.get("k")?.windowStart).toBe(700);
     expect(ledger.exhausted("k", 900, 1000, 2)).toBe(true);
-    expect(ledger.exhausted("k", 1301, 1000, 2)).toBe(false);
+    expect(ledger.exhausted("k", 1301, 1000, 2)).toBe(true);
+    expect(ledger.exhausted("k", 1701, 1000, 2)).toBe(false);
   });
 });

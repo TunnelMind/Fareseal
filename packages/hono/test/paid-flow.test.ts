@@ -656,3 +656,86 @@ describe("spec 187 Fable M3 / Opus L4 on #25: the request signal", () => {
     ).toThrow(/requestSignal/);
   });
 });
+
+// Spec 187 F10 N3 (Fable r2 on #28): a deferred paid pass is left out of the
+// per-key stats at decide(). When it ends unpaid (the handler runs past its
+// budget, the origin answers non-2xx, or the settle is refused) it is
+// counted as the unpaid request it was; a settled one stays uncounted (H2).
+describe("spec 187 F10 N3: a deferred pass that ends unpaid counts as unpaid", () => {
+  it("non-2xx, refused settle and late handler are counted; a settled pass is not", async () => {
+    const bot = await makeAgent();
+    const secret = generateSecretKey();
+    const arb = new FakeArbiter();
+    const app = new Hono();
+    app.use(
+      fareseal({
+        clientIp: () => "198.51.100.9", // required in arbiter mode
+        config: CFG,
+        siteKeys: { secret, pub: await publicKeyOf(secret) },
+        fetchDirectory: dirWith(bot.jwk),
+        nowS: () => NOW,
+        x402: { buildOffer, verifyProof, settles: true },
+        arbiter: {
+          client: arb.client,
+          verifyLocal: verifyProof,
+          requestSignal: "fires-on-disconnect",
+          handlerBudgetMs: 1_000,
+        },
+      }),
+    );
+    app.get("/missing", () => new Response("gone", { status: 404 }));
+    app.get("/slow", async () => {
+      await new Promise((r) => setTimeout(r, 1_200));
+      return new Response("late");
+    });
+    app.all("*", () => new Response("paid content"));
+    const wba = await signedRequest(bot, { expires: NOW + 300 });
+    const send = (path: string) =>
+      app.request(`http://example.com${path}`, {
+        headers: {
+          "user-agent": "curl/8.7.1",
+          accept: "*/*",
+          signature: wba.signature,
+          "signature-input": wba.signatureInput,
+          "signature-agent": wba.signatureAgent,
+          "x-payment": pay(),
+        },
+      });
+    const entry = async () => {
+      const r = await app.request("http://example.com/_fareseal/report", {
+        headers: { authorization: "Bearer sekrit" },
+      });
+      const body = (await r.json()) as {
+        agents: { key: string; requests: number; paths: string[] }[];
+      };
+      return body.agents.find((a) => a.key === bot.jwk.x);
+    };
+
+    // A settled pass: paid, so not in the per-key stats (H2).
+    expect((await send("/paid")).status).toBe(200);
+    expect(await entry()).toBeUndefined();
+
+    // The origin's non-2xx: uncharged, counted as unpaid.
+    expect((await send("/missing")).status).toBe(404);
+    expect(await entry()).toMatchObject({ requests: 1, paths: ["/missing"] });
+
+    // A refused settle: unpaid, counted.
+    arb.queue("settle", { status: "error" });
+    expect((await send("/article")).status).toBe(402);
+    expect(await entry()).toMatchObject({
+      requests: 2,
+      paths: ["/missing", "/article"],
+    });
+
+    // A handler past its budget (response-too-large): unpaid, counted.
+    expect((await send("/slow")).status).toBe(402);
+    expect(await entry()).toMatchObject({
+      requests: 3,
+      paths: ["/missing", "/article", "/slow"],
+    });
+
+    // Another settled pass still adds nothing.
+    expect((await send("/paid")).status).toBe(200);
+    expect(await entry()).toMatchObject({ requests: 3 });
+  }, 15_000);
+});

@@ -82,7 +82,17 @@ export class OfferLedger {
     if (OfferLedger.heldOnly(state)) state.windowStart = nowMs;
     state.offersSent += 1;
     this.roll(state, nowMs, windowMs);
-    if (state.offersInWindow === 0) this.offerStart.set(state, nowMs);
+    // Spec 187 F10 H1 + Fable N1 (Josh 2026-12-18): the first unpaid offer
+    // of a window opens it, for the toll and maze as for the receipt. For a
+    // key that never paid windowStart already equals nowMs here (new entry,
+    // rolled window, or held-only); for a key that has paid it moves from
+    // the paid second to this offer, so its maze ends one toll window after
+    // its first unpaid request, as a never-paid key's does, and no receipt
+    // can be used to work out the paid second.
+    if (state.offersInWindow === 0) {
+      state.windowStart = nowMs;
+      this.offerStart.set(state, nowMs);
+    }
     state.offersInWindow += 1;
     return state;
   }

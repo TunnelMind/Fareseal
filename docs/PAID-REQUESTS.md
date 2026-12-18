@@ -243,7 +243,8 @@ no agent**:
   shape does not say whether the payer signed with a key.
 
 Receipts signed before this release stay as signed and still name the key.
-The other types (`TOLL_IGNORED`, `SPOOF`, `VOUCHER_MISMATCH`) are unchanged.
+`SPOOF` is unchanged. `TOLL_IGNORED` and `VOUCHER_MISMATCH` change only as
+described below, for a key that has paid.
 
 ### What a reader can still draw
 
@@ -252,20 +253,27 @@ still shows which wallet paid your site, as it does with no Fareseal at all.
 Two channels that used to join an agent key to that payment are closed in
 this release (Josh, 2026-12-18):
 
-- **Later keyed receipts (fixed).** A key's next `TOLL_IGNORED` or
-  `VOUCHER_MISMATCH` after a paid or voucher pass opens its window at the
-  key's first unpaid request after the payment, never at the paid second. A
+- **Later keyed receipts (fixed).** After a paid or voucher pass, a key's
+  toll window opens again at its first unpaid request, for the published
+  receipt and for the toll alike. Its next `TOLL_IGNORED` or
+  `VOUCHER_MISMATCH` starts its window there, never at the paid second; a
   `VOUCHER_MISMATCH` with no unpaid request since the payment is dated from
-  its own request. The toll window, the grace and the maze are unchanged;
-  only the published `window_start` moved. Windows for keys that never paid
-  are unchanged.
+  its own request. And the maze now ends one toll window after the first
+  unpaid request for every key, so the end of a mazed run cannot give the
+  paid second either: a key that paid publishes exactly the keyed receipts
+  a key that never paid would publish for the same unpaid requests (a test
+  pins this). Before this release a key that paid was mazed until one
+  window after its payment. Windows for keys that never paid are unchanged.
 - **Signed traffic snapshots (fixed).** With the Cloudflare middleware's
   `snapshots` option on, each signed snapshot (every 60 s by default) lists
   each agent it saw, by verified key (or by user agent for an unsigned one),
   with its running request count and up to 20 sample paths per isolate. A
   paid or voucher pass is no longer counted there: it adds no request and no
-  path, and a key whose only requests were paid has no entry at all. The
-  Conduct Log Commons serves the snapshots three ways (the per-key agent
+  path, and a key whose only requests were paid has no entry at all. A paid
+  request that ends unpaid (settle-after-serve with a non-2xx answer, a
+  refused settle, or a handler past its budget) is counted as the unpaid
+  request it was.
+  The Conduct Log Commons serves the snapshots three ways (the per-key agent
   record, the raw signed export and per-user-agent stats), and all three read
   the same `agents`, so none of them counts a paid pass. The report's
   `would_have_paid_usd` estimate now counts unpaid requests only. With

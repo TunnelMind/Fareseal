@@ -642,6 +642,41 @@ function record(
   // Whether this goes in the agent ledger is core's keptFor, the same rule
   // the arrival reading shows, so the two cannot drift.
   if (keptFor(decision) !== LEDGER) return;
+  recordAgentEntry(stats, req, ua, identity, cap);
+}
+
+/**
+ * Spec 187 F10 N3 (Fable r2 on #28): a deferred paid pass is left out of
+ * the per-key stats at decide() (keptFor "no"), before its settle. When it
+ * ends unpaid (the handler ran out of budget, the origin answered non-2xx,
+ * or the settle was refused), nothing was paid, so it is counted here as
+ * the unpaid request it was: the same entry, request count and path an
+ * unpaid request from this identity gets.
+ */
+function recordUnpaid(
+  stats: Stats,
+  req: PipelineRequest,
+  identity: Identity | null,
+  cap: number,
+): void {
+  if (identity === null || identity.kind === "human") return;
+  if (keptFor({ identity }) !== LEDGER) return;
+  recordAgentEntry(
+    stats,
+    req,
+    req.userAgent.replace(/\p{Cc}/gu, ""),
+    identity,
+    cap,
+  );
+}
+
+function recordAgentEntry(
+  stats: Stats,
+  req: PipelineRequest,
+  ua: string,
+  identity: Exclude<Identity, { kind: "human" }>,
+  cap: number,
+): void {
   const key =
     identity.kind === "agent"
       ? identity.agentKey
@@ -1746,6 +1781,13 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
         // F3: a handler slower than its budget gets response-too-large.
         await flow.abandon(plan);
         withhold(c, "response-too-large");
+        // N3: it ended unpaid, so it counts as an unpaid request.
+        recordUnpaid(
+          stats,
+          req,
+          decision.identity,
+          cfg.limits.agent_ledger_max,
+        );
         return;
       }
       const origin = c.res;
@@ -1781,9 +1823,25 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
         },
         rb.phase,
       );
-      if (f.kind === "pass") return; // the origin's non-2xx, uncharged
+      // N3: both end unpaid, so each counts as an unpaid request.
+      if (f.kind === "pass") {
+        // the origin's non-2xx, uncharged
+        recordUnpaid(
+          stats,
+          req,
+          decision.identity,
+          cfg.limits.agent_ledger_max,
+        );
+        return;
+      }
       if (f.kind === "refuse") {
         withhold(c, f.reason);
+        recordUnpaid(
+          stats,
+          req,
+          decision.identity,
+          cfg.limits.agent_ledger_max,
+        );
         return;
       }
       releaseHeld(c, rb.held, f.body, f.transaction, f.payer, via);
