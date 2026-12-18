@@ -110,6 +110,9 @@ it("F10: the docs say what a paid pass publishes", () => {
     "payment, except the gaps named below",
     // Fable L1 on #30: the operator's counter for the gap.
     "`settledNotServed` counts\nnon-GET payments that settled and then lost the served mark",
+    // Fable L5 on data-api#209: the public per-site count is a lower bound.
+    "**The per-site count is a lower bound.**",
+    "Two paid passes on one site, for one `path_class`, in the same second\n  produce the same receipt, signature included, so the Conduct Log Commons\n  stores them as one row. The public per-site `PASS_PAID` count is therefore\n  a lower bound. The count of x402 payments is on-chain, as transfers to\n  your `pay_to`, and that count is an upper bound: it also includes\n  transfers not made through Fareseal and payments that settled without a\n  pass. Your private paid receipts hold one per settled payment only where\n  you have turned them on (they are off by default), except the gaps named\n  under *Paid receipts* below. A voucher pass is in neither: it makes no\n  transfer and gets no paid receipt.",
     // Fable M1 on #29: the residual a resend leaves.
     "**A resend of a payment.**",
     "A request that carries a payment and is refused before its handler is\n  counted under its key, with its path, in that minute's snapshot. So an\n  agent that sends a payment again (after a lost answer, a settle in doubt,\n  or because the 402 said the same payment may be retried) shows its key\n  active in the minute of that payment, even if it never asked before\n  paying. Only the sender's own key or user agent is counted: someone else\n  resending the payment is counted as themselves.",
