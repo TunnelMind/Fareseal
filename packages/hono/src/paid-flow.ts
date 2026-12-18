@@ -280,6 +280,13 @@ export interface PaidFlowCounters {
    * climbs here is a client hammering lookup/take with one payment.
    */
   rememberedRetries: number;
+  /**
+   * Spec 187 F10 (Fable L1 on #30): a non-GET whose own settle answered
+   * `settled` and whose served mark was then lost (a definite
+   * already-served). The payer was charged and not served, and no paid
+   * receipt or PASS_PAID is written for it; this is the operator's signal.
+   */
+  settledNotServed: number;
 }
 
 /** A zeroed PaidFlowCounters, to pass as `arbiter.counters` and read. */
@@ -289,6 +296,7 @@ export const newPaidFlowCounters = (): PaidFlowCounters => ({
   receiptsOwedWritten: 0,
   afterSettleFaults: 0,
   rememberedRetries: 0,
+  settledNotServed: 0,
 });
 
 export class PaidFlow {
@@ -670,6 +678,7 @@ export class PaidFlow {
       // withholds; only a throw or an unreadable answer still releases.
       if (a === "already-served") {
         phase.v = "retry-settled";
+        this.counters.settledNotServed += 1;
         // This request's own settle moved the money (Opus L1 on #29): the
         // refusal is flagged, so it is not counted under the key.
         return { kind: "refuse", reason: "already-served", settleSent: true };

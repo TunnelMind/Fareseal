@@ -29,7 +29,7 @@ import {
   signedRequest,
 } from "../../core/test/fixtures/wba.js";
 import { fareseal, type X402Adapter } from "../src/index.js";
-import { PaidFlow } from "../src/paid-flow.js";
+import { newPaidFlowCounters, PaidFlow } from "../src/paid-flow.js";
 import { FakeArbiter } from "./fixtures/arbiter.js";
 
 const CFG = `
@@ -52,6 +52,7 @@ const pay = () => {
 };
 
 async function setup() {
+  const counters = newPaidFlowCounters();
   const bot = await makeAgent();
   const secret = generateSecretKey();
   const batches: Receipt[][] = [];
@@ -80,6 +81,7 @@ async function setup() {
         client: arb.client,
         verifyLocal: verifyProof,
         requestSignal: "fires-on-disconnect",
+        counters,
       },
     }),
   );
@@ -116,7 +118,7 @@ async function setup() {
     };
     return body.agents.find((a) => a.key === bot.jwk.x);
   };
-  return { bot, arb, send, paidReceipts, allReceipts, entry };
+  return { bot, arb, send, paidReceipts, allReceipts, entry, counters };
 }
 
 describe("spec 187 F1: PASS_PAID only after a settled answer", () => {
@@ -942,18 +944,24 @@ describe("spec 187 F10: a refusal before the handler counts under the key", () =
   // the PR (a paid receipt needs the origin's 2xx, and the handler never
   // ran; a withheld request emits no PASS_PAID, as for GET).
   it("an arbiter POST that settles and then loses the served mark adds nothing", async () => {
-    const { bot, arb, send, entry, paidReceipts } = await setup();
+    const { bot, arb, send, entry, paidReceipts, counters } = await setup();
+    // A normal POST settles and is served: no count on the gap counter.
+    expect((await send(pay(), "POST")).status).toBe(200);
+    expect(counters.settledNotServed).toBe(0);
     arb.queue("served", { status: "ok", data: { answer: "already-served" } });
     const r = await send(pay(), "POST");
     expect(r.status).toBe(402);
     expect(((await r.json()) as { error: string }).error).toMatch(
       /already served once/,
     );
-    expect(arb.ops("settle")).toHaveLength(1);
-    expect(arb.ops("served")).toHaveLength(1);
+    expect(arb.ops("settle")).toHaveLength(2);
+    expect(arb.ops("served")).toHaveLength(2);
+    // Fable L1 on #30: the operator's signal for this gap.
+    expect(counters.settledNotServed).toBe(1);
     expect(await entry()).toBeUndefined();
+    // One PASS_PAID, for the served POST; none for the withheld one.
     const paid = await paidReceipts();
-    expect(paid).toHaveLength(0);
+    expect(paid).toHaveLength(1);
     expect(JSON.stringify(paid)).not.toContain(bot.jwk.x);
   });
 });

@@ -98,7 +98,8 @@ export interface ArbiterOptions {
   /**
    * The flow's per-isolate counters, filled in place: pass
    * newPaidFlowCounters() and read it (receiptsOwed, receiptsOwedWritten,
-   * rememberedRetries, afterSettleFaults, receiptLoggedFalse).
+   * rememberedRetries, afterSettleFaults, receiptLoggedFalse,
+   * settledNotServed).
    */
   counters?: PaidFlowCounters;
   /**
@@ -1470,8 +1471,9 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
     // doubt (settle-then-serve), so its money may have moved; or, with an
     // arbiter, it settled and then lost the served mark (Opus L1 on #29), so
     // its money did move. Such a request is refused and left out of the
-    // per-key stats, as a settle in doubt after serve is (#28 N3). An in-doubt answer from memory or a lookup
-    // (a resend) is still counted, so no key can hide behind a payment.
+    // per-key stats, as a settle in doubt after serve is (#28 N3). An
+    // in-doubt answer from memory or a lookup (a resend) is still counted,
+    // so no key can hide behind a payment.
     let ownSettleRefused = false;
     rb.stamp = () => {
       try {
