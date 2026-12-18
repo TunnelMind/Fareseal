@@ -275,6 +275,12 @@ this release (Josh, 2026-12-18):
   counted as the unpaid request it was. A pass whose payment settled, now
   or on an earlier request it retries, or whose settle is in doubt, is never
   counted, even if its body is withheld.
+  <!-- DRAFT for Josh (Opus L1, final pass on #28): the sentence below. -->
+  A request refused before its handler runs (a payment already served, a
+  nonce already used, a retry over its limit, or a settle in doubt at
+  verify) is counted as the unpaid request it is, whatever payment it
+  carries: not counting it would let a key hide its requests behind a
+  payment that is already spent.
   The Conduct Log Commons serves the snapshots three ways (the per-key agent
   record, the raw signed export and per-user-agent stats), and all three read
   the same `agents`, so none of them counts a paid pass. The report's

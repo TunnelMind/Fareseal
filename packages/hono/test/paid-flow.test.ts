@@ -101,7 +101,21 @@ async function setup() {
     await reporter.flush();
     return batches.flat().filter((r) => r.type === "PASS_PAID");
   };
-  return { bot, arb, send, paidReceipts };
+  const allReceipts = async () => {
+    await new Promise((r) => setTimeout(r, 20));
+    await reporter.flush();
+    return batches.flat();
+  };
+  const entry = async () => {
+    const r = await app.request("http://example.com/_fareseal/report", {
+      headers: { authorization: "Bearer sekrit" },
+    });
+    const body = (await r.json()) as {
+      agents: { key: string; requests: number; paths: string[] }[];
+    };
+    return body.agents.find((a) => a.key === bot.jwk.x);
+  };
+  return { bot, arb, send, paidReceipts, allReceipts, entry };
 }
 
 describe("spec 187 F1: PASS_PAID only after a settled answer", () => {
@@ -824,4 +838,37 @@ describe("spec 187 F10 N3: a deferred pass that ends unpaid counts as unpaid", (
     // No second settle: the payment moved once.
     expect(arb.ops("settle")).toHaveLength(1);
   }, 15_000);
+});
+
+// Opus L1 on #28 (final pass): a request refused before its handler runs is
+// never a pass. It is refused at decide and counted under its key as the
+// unpaid request it is, whatever payment it carries (already-served,
+// nonce-used, retry-limit, retry-not-served, payment-in-flight, and a
+// settle-unconfirmed or no-transaction-id at verify). Deliberate: anyone
+// holding a spent or captured payment header can cause these refusals, so
+// not counting them would let a key hide its requests behind it.
+describe("spec 187 F10: a refusal before the handler counts under the key", () => {
+  it("three resends of a served payment give requests 3 and no keyed receipt", async () => {
+    const { bot, send, allReceipts, entry } = await setup();
+    const p = pay();
+    expect((await send(p)).status).toBe(200);
+    // The paid pass itself adds nothing (H2).
+    expect(await entry()).toBeUndefined();
+
+    for (let i = 0; i < 3; i += 1) {
+      const r = await send(p);
+      expect(r.status).toBe(402);
+      expect(((await r.json()) as { error: string }).error).toMatch(
+        /already served once/,
+      );
+    }
+    expect(await entry()).toMatchObject({ requests: 3, paths: ["/article"] });
+
+    const receipts = await allReceipts();
+    // One PASS_PAID for the one settled payment, naming no agent.
+    expect(receipts.filter((r) => r.type === "PASS_PAID")).toHaveLength(1);
+    // No keyed receipt from any resend.
+    expect(receipts.filter((r) => r.agent_key !== null)).toEqual([]);
+    expect(JSON.stringify(receipts)).not.toContain(bot.jwk.x);
+  });
 });
