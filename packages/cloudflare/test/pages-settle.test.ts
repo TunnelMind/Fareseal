@@ -931,6 +931,27 @@ describe("makeSettlingVerify — FR-001 classifier table (T005)", () => {
   // have broadcast the transfer, so it is not "retry the same payment".
   const timedOut = () =>
     new DOMException("The operation timed out", "TimeoutError");
+  // Opus L2 on #29: a copy that joins the in-flight settle of the same
+  // payment is answered from that settle, not by a settle of its own, so it
+  // carries no settleSent (it is counted under its key); the leader does.
+  it("an inflight join of a settle in doubt carries no settleSent; the leader does", async () => {
+    const t = table(200, {});
+    t.s.throws = timedOut();
+    const xp = freshPayment();
+    const [leader, copy] = await Promise.all([
+      t.verify(xp, t.cfg),
+      t.verify(xp, t.cfg),
+    ]);
+    expect(t.s.calls).toBe(1); // the copy joined, it did not settle
+    expect(leader).toEqual({
+      ok: false,
+      payer: null,
+      reason: "settle-unconfirmed",
+      settleSent: true,
+    });
+    expect(copy.reason).toBe("settle-unconfirmed");
+    expect(copy).not.toHaveProperty("settleSent");
+  });
   it("row 3a (R006): the settle fetch times out → settle-unconfirmed, not cached, not counted, not served", async () => {
     const t = table(200, {});
     t.s.throws = timedOut();

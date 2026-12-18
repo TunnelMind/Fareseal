@@ -925,10 +925,36 @@ describe("spec 187 F10: a refusal before the handler counts under the key", () =
     expect(arb.ops("settle")).toHaveLength(1);
     expect(await entry()).toBeUndefined();
 
-    // The resend: answered from this isolate's memory and a lookup.
+    // The resend (Fable L3 on #29): the lookup answers unused, so it is
+    // treated as a fresh request, and the reservation the first POST still
+    // holds refuses it (payment-in-use). Counted under the key.
     const r2 = await send(p, "POST");
     expect(r2.status).toBe(402);
+    expect(((await r2.json()) as { error: string }).error).toMatch(
+      /this payment is in use by another request/,
+    );
     expect(await entry()).toMatchObject({ requests: 1 });
+  });
+
+  // Opus L1 on #29: a non-GET whose own settle answered `settled` and whose
+  // served mark is then lost (already-served) is withheld. The money moved
+  // by this request, so it is not counted under the key. Its receipts: see
+  // the PR (a paid receipt needs the origin's 2xx, and the handler never
+  // ran; a withheld request emits no PASS_PAID, as for GET).
+  it("an arbiter POST that settles and then loses the served mark adds nothing", async () => {
+    const { bot, arb, send, entry, paidReceipts } = await setup();
+    arb.queue("served", { status: "ok", data: { answer: "already-served" } });
+    const r = await send(pay(), "POST");
+    expect(r.status).toBe(402);
+    expect(((await r.json()) as { error: string }).error).toMatch(
+      /already served once/,
+    );
+    expect(arb.ops("settle")).toHaveLength(1);
+    expect(arb.ops("served")).toHaveLength(1);
+    expect(await entry()).toBeUndefined();
+    const paid = await paidReceipts();
+    expect(paid).toHaveLength(0);
+    expect(JSON.stringify(paid)).not.toContain(bot.jwk.x);
   });
 });
 
