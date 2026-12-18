@@ -103,7 +103,7 @@ it("F10: the docs say what a paid pass publishes", () => {
     "settle refused with a definite answer",
     "A pass whose payment settled, now\n  or on an earlier request it retries, or whose settle is in doubt, is never\n  counted, even if its body is withheld.",
     // Opus L1, final pass on #28: a refusal before the handler is counted.
-    "A request refused before its handler runs (a payment already served, a\n  nonce already used, a retry over its limit, or a settle in doubt at\n  verify) is counted as the unpaid request it is, whatever payment it\n  carries: not counting it would let a key hide its requests behind a\n  payment that is already spent.",
+    "A request refused before its handler runs (a payment already served, a\n  nonce already used, a retry over its limit, or a settle in doubt that the\n  verifier answers) is counted as the unpaid request it is, whatever payment\n  it carries: not counting it would let a key hide its requests behind a\n  payment that is already spent. A verifier that throws instead is answered\n  by Rule B before anything is counted, so that request is not counted.",
   ])
     expect(doc).toContain(point);
 });

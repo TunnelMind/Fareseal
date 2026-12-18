@@ -28,7 +28,7 @@ import {
   NOW,
   signedRequest,
 } from "../../core/test/fixtures/wba.js";
-import { fareseal } from "../src/index.js";
+import { fareseal, type X402Adapter } from "../src/index.js";
 import { PaidFlow } from "../src/paid-flow.js";
 import { FakeArbiter } from "./fixtures/arbiter.js";
 
@@ -870,5 +870,80 @@ describe("spec 187 F10: a refusal before the handler counts under the key", () =
     // No keyed receipt from any resend.
     expect(receipts.filter((r) => r.agent_key !== null)).toEqual([]);
     expect(JSON.stringify(receipts)).not.toContain(bot.jwk.x);
+  });
+});
+
+// Opus M1 on #29: a settle in doubt at verify is counted only when the
+// verifier answers it. A settling verifier that throws is answered by Rule B
+// (error-only, settle-unconfirmed) before record() runs, so it adds nothing.
+describe("spec 187 F10: a settle in doubt at verify", () => {
+  async function verifySetup(verify: X402Adapter["verifyProof"]) {
+    const bot = await makeAgent();
+    const secret = generateSecretKey();
+    const reporter = new ReceiptReporter({
+      url: "https://log.test/ingest",
+      autoFlush: false,
+      fetchFn: (async () => new Response("", { status: 200 })) as typeof fetch,
+    });
+    const app = new Hono();
+    app.use(
+      fareseal({
+        config: CFG,
+        siteKeys: { secret, pub: await publicKeyOf(secret) },
+        reporter,
+        fetchDirectory: dirWith(bot.jwk),
+        nowS: () => NOW,
+        x402: { buildOffer, verifyProof: verify, settles: true },
+      }),
+    );
+    app.all("*", () => new Response("paid content"));
+    const wba = await signedRequest(bot, { expires: NOW + 300 });
+    const send = () =>
+      app.request("http://example.com/article", {
+        headers: {
+          "user-agent": "curl/8.7.1",
+          accept: "*/*",
+          signature: wba.signature,
+          "signature-input": wba.signatureInput,
+          "signature-agent": wba.signatureAgent,
+          "x-payment": pay(),
+        },
+      });
+    const entry = async () => {
+      const r = await app.request("http://example.com/_fareseal/report", {
+        headers: { authorization: "Bearer sekrit" },
+      });
+      const body = (await r.json()) as {
+        agents: { key: string; requests: number }[];
+      };
+      return body.agents.find((a) => a.key === bot.jwk.x);
+    };
+    return { send, entry };
+  }
+
+  it("counted when answered, not when the verifier throws", async () => {
+    // The verifier answers: a refusal at decide, counted under the key.
+    const answered = await verifySetup(async () => ({
+      ok: false,
+      payer: null,
+      reason: "settle-unconfirmed",
+    }));
+    const r1 = await answered.send();
+    expect(r1.status).toBe(402);
+    expect(((await r1.json()) as { error: string }).error).toMatch(
+      /settlement status unconfirmed/,
+    );
+    expect(await answered.entry()).toMatchObject({ requests: 1 });
+
+    // The verifier throws: Rule B answers before anything is counted.
+    const thrown = await verifySetup(async () => {
+      throw new Error("facilitator unreachable");
+    });
+    const r2 = await thrown.send();
+    expect(r2.status).toBe(402);
+    expect(((await r2.json()) as { error: string }).error).toMatch(
+      /settlement status unconfirmed/,
+    );
+    expect(await thrown.entry()).toBeUndefined();
   });
 });
