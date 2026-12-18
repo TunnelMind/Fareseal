@@ -254,8 +254,8 @@ describe("receiptFactsFor - decisions map to receipt facts", () => {
 
   it("strips control characters from the UA on every receipt type", () => {
     const dirty = { userAgent: "Bo\u0000t\r\n/1.0\u0007", path: "/a/b" };
-    // PASS_PAID publishes no UA at all (F10, below), so the UA-bearing
-    // types stand in for it here.
+    // PASS_PAID publishes no UA at all (F10, below), so the three
+    // UA-bearing types are checked here and PASS_PAID must stay empty.
     const decisions: Decision[] = [
       {
         action: "reject",
@@ -268,9 +268,22 @@ describe("receiptFactsFor - decisions map to receipt facts", () => {
         reason: "toll-ignored",
         identity: agentIdentity,
       },
+      {
+        action: "consequence",
+        reason: "spoof",
+        identity: { kind: "spoofer", claimedKey: "c", claimedKeyId: "id" },
+      },
     ];
     for (const decision of decisions) {
       expect(receiptFactsFor(decision, dirty, window)?.ua).toBe("Bot/1.0");
+    }
+    for (const reason of ["paid", "voucher"] as const) {
+      const facts = receiptFactsFor(
+        { action: "pass", reason, identity: agentIdentity },
+        dirty,
+        window,
+      );
+      expect(facts?.ua).toBe("");
     }
   });
 });
