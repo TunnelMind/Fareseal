@@ -657,15 +657,19 @@ describe("spec 187 Fable M3 / Opus L4 on #25: the request signal", () => {
   });
 });
 
-// Spec 187 F10 N3 (Fable r2 on #28): a deferred paid pass is left out of the
-// per-key stats at decide(). When it ends unpaid (the handler runs past its
-// budget, the origin answers non-2xx, or the settle is refused) it is
-// counted as the unpaid request it was; a settled one stays uncounted (H2).
+// Spec 187 F10 N3 (Fable r2 on #28; Opus delta M1): a deferred paid pass is
+// left out of the per-key stats at decide(). When it ends unpaid (the
+// handler runs past its budget, the origin answers non-2xx, or the settle is
+// refused with a definite answer) it is counted as the unpaid request it was.
+// A pass whose payment settled, or whose settle is in doubt, is never
+// counted, even when its body is withheld: that would put a paid request
+// back in the key's snapshot entry (H2).
 describe("spec 187 F10 N3: a deferred pass that ends unpaid counts as unpaid", () => {
-  it("non-2xx, refused settle and late handler are counted; a settled pass is not", async () => {
+  async function n3Setup() {
     const bot = await makeAgent();
     const secret = generateSecretKey();
     const arb = new FakeArbiter();
+    let abort: AbortController | null = null;
     const app = new Hono();
     app.use(
       fareseal({
@@ -688,9 +692,14 @@ describe("spec 187 F10 N3: a deferred pass that ends unpaid counts as unpaid", (
       await new Promise((r) => setTimeout(r, 1_200));
       return new Response("late");
     });
+    // The client leaves while the handler runs (E5's abort-in-handler).
+    app.get("/leave", () => {
+      abort?.abort();
+      return new Response("paid content");
+    });
     app.all("*", () => new Response("paid content"));
     const wba = await signedRequest(bot, { expires: NOW + 300 });
-    const send = (path: string) =>
+    const send = async (path: string, signal?: AbortSignal) =>
       app.request(`http://example.com${path}`, {
         headers: {
           "user-agent": "curl/8.7.1",
@@ -700,6 +709,7 @@ describe("spec 187 F10 N3: a deferred pass that ends unpaid counts as unpaid", (
           "signature-agent": wba.signatureAgent,
           "x-payment": pay(),
         },
+        ...(signal ? { signal } : {}),
       });
     const entry = async () => {
       const r = await app.request("http://example.com/_fareseal/report", {
@@ -710,7 +720,16 @@ describe("spec 187 F10 N3: a deferred pass that ends unpaid counts as unpaid", (
       };
       return body.agents.find((a) => a.key === bot.jwk.x);
     };
+    const leave = async () => {
+      abort = new AbortController();
+      await send("/leave", abort.signal).catch(() => {});
+      abort = null;
+    };
+    return { arb, send, entry, leave };
+  }
 
+  it("non-2xx, a definite settle refusal and a late handler are counted; a settled pass is not", async () => {
+    const { arb, send, entry } = await n3Setup();
     // A settled pass: paid, so not in the per-key stats (H2).
     expect((await send("/paid")).status).toBe(200);
     expect(await entry()).toBeUndefined();
@@ -719,8 +738,9 @@ describe("spec 187 F10 N3: a deferred pass that ends unpaid counts as unpaid", (
     expect((await send("/missing")).status).toBe(404);
     expect(await entry()).toMatchObject({ requests: 1, paths: ["/missing"] });
 
-    // A refused settle: unpaid, counted.
-    arb.queue("settle", { status: "error" });
+    // A settle refused with a definite answer (the authorization expired):
+    // no money moved, counted.
+    arb.queue("settle", { status: "ok", data: { answer: "expired" } });
     expect((await send("/article")).status).toBe(402);
     expect(await entry()).toMatchObject({
       requests: 2,
@@ -738,4 +758,20 @@ describe("spec 187 F10 N3: a deferred pass that ends unpaid counts as unpaid", (
     expect((await send("/paid")).status).toBe(200);
     expect(await entry()).toMatchObject({ requests: 3 });
   }, 15_000);
+
+  it("a settle in doubt (settle-unconfirmed) adds nothing", async () => {
+    const { arb, send, entry } = await n3Setup();
+    arb.queue("settle", { status: "error" });
+    expect((await send("/article")).status).toBe(402);
+    expect(await entry()).toBeUndefined();
+  });
+
+  it("settled, then the client left before the release (retry-error), adds nothing", async () => {
+    const { arb, entry, leave } = await n3Setup();
+    await leave();
+    // The payment settled once and the body was never served.
+    expect(arb.ops("settle")).toHaveLength(1);
+    expect([...arb.rows.values()][0]?.served).toBe(false);
+    expect(await entry()).toBeUndefined();
+  });
 });

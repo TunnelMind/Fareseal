@@ -271,8 +271,9 @@ this release (Josh, 2026-12-18):
   paid or voucher pass is no longer counted there: it adds no request and no
   path, and a key whose only requests were paid has no entry at all. A paid
   request that ends unpaid (settle-after-serve with a non-2xx answer, a
-  refused settle, or a handler past its budget) is counted as the unpaid
-  request it was.
+  settle refused with a definite answer, or a handler past its budget) is
+  counted as the unpaid request it was. A pass whose payment settled, or
+  whose settle is in doubt, is never counted, even if its body is withheld.
   The Conduct Log Commons serves the snapshots three ways (the per-key agent
   record, the raw signed export and per-user-agent stats), and all three read
   the same `agents`, so none of them counts a paid pass. The report's

@@ -1792,6 +1792,9 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
       }
       const origin = c.res;
       rb.held = { status: origin.status, headers: new Headers(origin.headers) };
+      // N3 (Opus delta M1 on #28): whether this request's settle answered
+      // (money moved), so a later refusal is not counted as unpaid.
+      let settledHere = false;
       const f = await flow.finish(
         plan,
         {
@@ -1808,6 +1811,7 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
           // or an `already-settled` that moved the row (receipt_logged is
           // present only on that call). Written even when the client left.
           onSettled: (s) => {
+            settledHere = true;
             const held = rb.held;
             if (!held) return;
             if (s.own || s.receiptLogged !== undefined)
@@ -1836,12 +1840,16 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
       }
       if (f.kind === "refuse") {
         withhold(c, f.reason);
-        recordUnpaid(
-          stats,
-          req,
-          decision.identity,
-          cfg.limits.agent_ledger_max,
-        );
+        // N3: only a request whose payment did not move counts as unpaid. A
+        // settle that answered (onSettled fired) moved money, and one in
+        // doubt may have: both stay uncounted, as a paid pass is (H2).
+        if (!settledHere && f.reason !== "settle-unconfirmed")
+          recordUnpaid(
+            stats,
+            req,
+            decision.identity,
+            cfg.limits.agent_ledger_max,
+          );
         return;
       }
       releaseHeld(c, rb.held, f.body, f.transaction, f.payer, via);

@@ -23,12 +23,11 @@ export class OfferLedger {
   // the entry itself, so it goes when the entry is evicted.
   private readonly heldStart = new WeakMap<OfferState, number>();
   // Spec 187 F10 H1 (Josh 2026-12-18): when the first unpaid offer of the
-  // current window arrived, for the signed receipt only. For a key that has
-  // never paid it always equals windowStart. After a payment windowStart is
-  // the paid second (it keeps driving `exhausted`, so the maze and the grace
-  // are unchanged), but a receipt that dated itself from it would put the
-  // paid second beside the agent key. recordPaid clears this; the next offer
-  // sets it again.
+  // current window arrived, for the signed receipt. For a key that has never
+  // paid it always equals windowStart. After a payment windowStart is the
+  // paid second only until the next unpaid offer, which moves it there (N1);
+  // offerStart dates the receipt from that same offer. recordPaid clears it;
+  // the next offer sets it again.
   private readonly offerStart = new WeakMap<OfferState, number>();
 
   constructor(private readonly maxEntries: number) {}
