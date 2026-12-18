@@ -85,8 +85,9 @@ async function setup() {
   );
   app.all("*", () => new Response("paid content"));
   const wba = await signedRequest(bot, { expires: NOW + 300 });
-  const send = (xPayment: string) =>
+  const send = (xPayment: string, method = "GET") =>
     app.request("http://example.com/article", {
+      method,
       headers: {
         "user-agent": "curl/8.7.1",
         accept: "*/*",
@@ -840,29 +841,33 @@ describe("spec 187 F10 N3: a deferred pass that ends unpaid counts as unpaid", (
   }, 15_000);
 });
 
-// Opus L1 on #28 (final pass): a request refused before its handler runs is
-// never a pass. It is refused at decide and counted under its key as the
-// unpaid request it is, whatever payment it carries (already-served,
-// nonce-used, retry-limit, retry-not-served, payment-in-flight, and a
-// settle-unconfirmed or no-transaction-id at verify). Deliberate: anyone
-// holding a spent or captured payment header can cause these refusals, so
-// not counting them would let a key hide its requests behind it.
+// Opus L1 on #28 (final pass), Fable r1 on #29: a request refused before its
+// handler runs is never a pass. It is refused at decide and counted under its
+// key as an unpaid request, whatever payment it carries (for example
+// already-served, nonce-used, retry-limit, retry-not-served,
+// payment-in-flight, or a settle in doubt answered from memory or a lookup).
+// Deliberate: anyone holding a spent or captured payment header can cause
+// these refusals, so not counting them would let a key hide its requests
+// behind it. The one exception is this request's own settle answered in
+// doubt (settle-then-serve), below.
 describe("spec 187 F10: a refusal before the handler counts under the key", () => {
-  it("three resends of a served payment give requests 3 and no keyed receipt", async () => {
+  it("five resends of a served payment give requests 5 and no keyed receipt", async () => {
     const { bot, send, allReceipts, entry } = await setup();
     const p = pay();
     expect((await send(p)).status).toBe(200);
     // The paid pass itself adds nothing (H2).
     expect(await entry()).toBeUndefined();
 
-    for (let i = 0; i < 3; i += 1) {
+    // Five, past offer_grace (3): a resend that ever fed the ledger would
+    // reach the consequence and sign a keyed TOLL_IGNORED (Fable L2).
+    for (let i = 0; i < 5; i += 1) {
       const r = await send(p);
       expect(r.status).toBe(402);
       expect(((await r.json()) as { error: string }).error).toMatch(
         /already served once/,
       );
     }
-    expect(await entry()).toMatchObject({ requests: 3, paths: ["/article"] });
+    expect(await entry()).toMatchObject({ requests: 5, paths: ["/article"] });
 
     const receipts = await allReceipts();
     // One PASS_PAID for the one settled payment, naming no agent.
@@ -871,11 +876,68 @@ describe("spec 187 F10: a refusal before the handler counts under the key", () =
     expect(receipts.filter((r) => r.agent_key !== null)).toEqual([]);
     expect(JSON.stringify(receipts)).not.toContain(bot.jwk.x);
   });
+
+  // Fable L3: the two in-doubt rows a resend meets after a lost answer.
+  it("a resend that meets an unknown row or an in_flight row is counted, with no keyed receipt", async () => {
+    const { bot, arb, send, allReceipts, entry } = await setup();
+    const binding = String(
+      await requestBinding(
+        requestBindingInputOf("http://example.com/article", "GET"),
+      ),
+    );
+    const unknown = pay();
+    arb.seed(unknown, { state: "unknown", binding });
+    const r1 = await send(unknown);
+    expect(r1.status).toBe(402);
+    expect(((await r1.json()) as { error: string }).error).toMatch(
+      /settlement status unconfirmed/,
+    );
+    expect(await entry()).toMatchObject({ requests: 1 });
+
+    const inFlight = pay();
+    arb.seed(inFlight, { state: "in_flight", binding });
+    const r2 = await send(inFlight);
+    expect(r2.status).toBe(402);
+    expect(((await r2.json()) as { error: string }).error).toMatch(
+      /being settled by another request/,
+    );
+    expect(await entry()).toMatchObject({ requests: 2 });
+
+    const receipts = await allReceipts();
+    expect(receipts.filter((r) => r.agent_key !== null)).toEqual([]);
+    expect(JSON.stringify(receipts)).not.toContain(bot.jwk.x);
+  });
+
+  // Fable M2 on #29 (coordinator's call under Josh's F10 word): a settle in
+  // doubt is never counted. Settle-then-serve (every method but GET with an
+  // arbiter) sends the settle before the handler; when that request's own
+  // settle answers in doubt, the money may have moved, so it adds nothing.
+  // The resend of that payment is answered from memory and is counted.
+  it("an arbiter POST whose own settle is in doubt adds nothing; its resend is counted", async () => {
+    const { arb, send, entry } = await setup();
+    const p = pay();
+    arb.queue("settle", { status: "error" });
+    const r1 = await send(p, "POST");
+    expect(r1.status).toBe(402);
+    expect(((await r1.json()) as { error: string }).error).toMatch(
+      /settlement status unconfirmed/,
+    );
+    expect(arb.ops("settle")).toHaveLength(1);
+    expect(await entry()).toBeUndefined();
+
+    // The resend: answered from this isolate's memory and a lookup.
+    const r2 = await send(p, "POST");
+    expect(r2.status).toBe(402);
+    expect(await entry()).toMatchObject({ requests: 1 });
+  });
 });
 
-// Opus M1 on #29: a settle in doubt at verify is counted only when the
-// verifier answers it. A settling verifier that throws is answered by Rule B
-// (error-only, settle-unconfirmed) before record() runs, so it adds nothing.
+// Opus M1 and Fable M2 on #29: a settling verifier. When this request's own
+// settle call answers in doubt (settleSent: true), the money may have moved,
+// so the request adds nothing; the same answer from the verifier's memory
+// (a resend, no settleSent) is counted. A verifier that throws is answered
+// by Rule B (error-only, settle-unconfirmed) before record() runs, so it
+// adds nothing either.
 describe("spec 187 F10: a settle in doubt at verify", () => {
   async function verifySetup(verify: X402Adapter["verifyProof"]) {
     const bot = await makeAgent();
@@ -921,28 +983,53 @@ describe("spec 187 F10: a settle in doubt at verify", () => {
     return { send, entry };
   }
 
-  it("counted when answered, not when the verifier throws", async () => {
-    // The verifier answers: a refusal at decide, counted under the key.
-    const answered = await verifySetup(async () => ({
-      ok: false,
-      payer: null,
-      reason: "settle-unconfirmed",
-    }));
-    const r1 = await answered.send();
-    expect(r1.status).toBe(402);
-    expect(((await r1.json()) as { error: string }).error).toMatch(
-      /settlement status unconfirmed/,
-    );
-    expect(await answered.entry()).toMatchObject({ requests: 1 });
+  const unconfirmedText = /settlement status unconfirmed/;
+  const noTxText = /no transaction id/;
 
+  it("this request's own settle in doubt adds nothing", async () => {
+    for (const [reason, text] of [
+      ["settle-unconfirmed", unconfirmedText],
+      ["no-transaction-id", noTxText],
+    ] as const) {
+      const own = await verifySetup(async () => ({
+        ok: false,
+        payer: null,
+        reason,
+        settleSent: true,
+      }));
+      const r = await own.send();
+      expect(r.status).toBe(402);
+      expect(((await r.json()) as { error: string }).error).toMatch(text);
+      expect(await own.entry()).toBeUndefined();
+    }
+  });
+
+  it("the same answer from memory or a lookup (a resend) is counted", async () => {
+    for (const [reason, text] of [
+      ["settle-unconfirmed", unconfirmedText],
+      ["no-transaction-id", noTxText],
+    ] as const) {
+      const memory = await verifySetup(async () => ({
+        ok: false,
+        payer: null,
+        reason,
+      }));
+      const r = await memory.send();
+      expect(r.status).toBe(402);
+      expect(((await r.json()) as { error: string }).error).toMatch(text);
+      expect(await memory.entry()).toMatchObject({ requests: 1 });
+    }
+  });
+
+  it("a verifier that throws adds nothing", async () => {
     // The verifier throws: Rule B answers before anything is counted.
     const thrown = await verifySetup(async () => {
       throw new Error("facilitator unreachable");
     });
-    const r2 = await thrown.send();
-    expect(r2.status).toBe(402);
-    expect(((await r2.json()) as { error: string }).error).toMatch(
-      /settlement status unconfirmed/,
+    const r = await thrown.send();
+    expect(r.status).toBe(402);
+    expect(((await r.json()) as { error: string }).error).toMatch(
+      unconfirmedText,
     );
     expect(await thrown.entry()).toBeUndefined();
   });

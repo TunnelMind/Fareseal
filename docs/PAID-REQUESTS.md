@@ -275,13 +275,18 @@ this release (Josh, 2026-12-18):
   counted as the unpaid request it was. A pass whose payment settled, now
   or on an earlier request it retries, or whose settle is in doubt, is never
   counted, even if its body is withheld.
-  <!-- DRAFT for Josh (Opus L1, final pass on #28): the sentence below. -->
-  A request refused before its handler runs (a payment already served, a
-  nonce already used, a retry over its limit, or a settle in doubt that the
-  verifier answers) is counted as the unpaid request it is, whatever payment
-  it carries: not counting it would let a key hide its requests behind a
-  payment that is already spent. A verifier that throws instead is answered
-  by Rule B before anything is counted, so that request is not counted.
+  <!-- DRAFT for Josh (Opus L1 on #28, Fable M2 on #29): the sentences below. -->
+  A request refused before its handler runs (for example a payment already
+  served, a nonce already used, or a retry over its limit) is counted as an
+  unpaid request, whatever payment it carries: not counting it would let a
+  key hide its requests behind a payment that is already spent. One refusal
+  is not counted: where the settle is sent before the handler
+  (settle-then-serve, and every method but GET with an arbiter) and this
+  request's own settle answers that it cannot confirm it, the payment may
+  have gone through, so the request is left out, as a settle in doubt after
+  serve is. The same answer given from memory or a lookup, to a payment sent
+  again, is counted. A verifier that throws instead is answered by Rule B
+  before anything is counted, so that request is not counted either.
   The Conduct Log Commons serves the snapshots three ways (the per-key agent
   record, the raw signed export and per-user-agent stats), and all three read
   the same `agents`, so none of them counts a paid pass. The report's
@@ -303,6 +308,14 @@ What remains, stated plainly:
   active in the minute of the payment; a wallet that pays more than once
   gives one such minute per payment. Only a coarser per-key snapshot would
   end this, and that was not picked.
+- **A resend of a payment.** <!-- DRAFT for Josh (Fable M1 on #29). -->
+  A request that carries a payment and is refused before its handler is
+  counted under its key, with its path, in that minute's snapshot. So an
+  agent that sends a payment again (after a lost answer, a settle in doubt,
+  or because the 402 said the same payment may be retried) shows its key
+  active in the minute of that payment, even if it never asked before
+  paying. Only the sender's own key or user agent is counted: someone else
+  resending the payment is counted as themselves.
 
 One more operator note: `path_class` is the first path segment, chosen by
 the requester, up to 256 characters. After F10 it is the one free-text field

@@ -520,7 +520,14 @@ export function makeSettlingVerify(
     // and not counted: the same payment can be sent again.
     const answerUnconfirmed = (): X402VerifyResult => {
       remember(unconfirmed, key, Date.now(), UNCONFIRMED_CAP);
-      return { ok: false, payer: null, reason: "settle-unconfirmed" };
+      // This request's own settle call (Fable M2 on #29): the money may
+      // have moved, so hono leaves it out of the per-key stats.
+      return {
+        ok: false,
+        payer: null,
+        reason: "settle-unconfirmed",
+        settleSent: true,
+      };
     };
     const settle = async (): Promise<X402VerifyResult> => {
       try {
@@ -572,7 +579,16 @@ export function makeSettlingVerify(
             // leave payerFails alone: a malformed answer is not the payer's
             // fault.
             remember(seenPayments, key, "no-transaction-id");
-            return { ok: false, payer: null, reason: "no-transaction-id" };
+            // Settled by this request's own call, with no id to show for
+            // it: hono leaves it out of the per-key stats (Fable M2 on #29).
+            // A later resend is answered from seenPayments, without the
+            // flag, and is counted.
+            return {
+              ok: false,
+              payer: null,
+              reason: "no-transaction-id",
+              settleSent: true,
+            };
           }
           remember(seenPayments, key, "already-settled"); // EIP-3009 nonces are single-use
           payerFails.delete(payer);

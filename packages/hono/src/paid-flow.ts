@@ -149,7 +149,11 @@ export interface Plan {
 }
 
 export type Check =
-  | { kind: "refuse"; reason: string }
+  /**
+   * settleSent: this request's own settle call answered in doubt
+   * (settle-then-serve), so the money may have moved (Fable M2 on #29).
+   */
+  | { kind: "refuse"; reason: string; settleSent?: true }
   /** GET: run the handler, hold its answer, then `finish`. */
   | { kind: "serve"; plan: Plan }
   /** Not GET (Q13 default): settled before the handler and marked served. */
@@ -646,7 +650,9 @@ export class PaidFlow {
     // never re-run (E3 L5: retry-not-served).
     const s = await this.settle(plan, phase, input.waitUntil);
     if (s.kind === "refuse")
-      return s.reason === "settle-unconfirmed" ? s : done(s);
+      return s.reason === "settle-unconfirmed"
+        ? { ...s, settleSent: true }
+        : done(s);
     if (s.kind === "already") {
       const r = await this.retrySettled(plan, phase);
       return done(r.kind === "serve" ? refuse("retry-not-served") : r);
