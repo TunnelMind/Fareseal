@@ -697,9 +697,20 @@ describe("spec 187 F10 N3: a deferred pass that ends unpaid counts as unpaid", (
       abort?.abort();
       return new Response("paid content");
     });
+    // One path for the retry case: what its handler does is set per request.
+    let onceMode: "leave" | "404" | "slow" = "leave";
+    app.get("/once", async () => {
+      if (onceMode === "404") return new Response("gone", { status: 404 });
+      if (onceMode === "slow") {
+        await new Promise((r) => setTimeout(r, 1_200));
+        return new Response("late");
+      }
+      abort?.abort();
+      return new Response("paid content");
+    });
     app.all("*", () => new Response("paid content"));
     const wba = await signedRequest(bot, { expires: NOW + 300 });
-    const send = async (path: string, signal?: AbortSignal) =>
+    const send = async (path: string, signal?: AbortSignal, xPayment = pay()) =>
       app.request(`http://example.com${path}`, {
         headers: {
           "user-agent": "curl/8.7.1",
@@ -707,7 +718,7 @@ describe("spec 187 F10 N3: a deferred pass that ends unpaid counts as unpaid", (
           signature: wba.signature,
           "signature-input": wba.signatureInput,
           "signature-agent": wba.signatureAgent,
-          "x-payment": pay(),
+          "x-payment": xPayment,
         },
         ...(signal ? { signal } : {}),
       });
@@ -725,7 +736,15 @@ describe("spec 187 F10 N3: a deferred pass that ends unpaid counts as unpaid", (
       await send("/leave", abort.signal).catch(() => {});
       abort = null;
     };
-    return { arb, send, entry, leave };
+    const setOnce = (m: "leave" | "404" | "slow") => {
+      onceMode = m;
+    };
+    const sendLeaving = async (path: string, xPayment: string) => {
+      abort = new AbortController();
+      await send(path, abort.signal, xPayment).catch(() => {});
+      abort = null;
+    };
+    return { arb, send, entry, leave, setOnce, sendLeaving };
   }
 
   it("non-2xx, a definite settle refusal and a late handler are counted; a settled pass is not", async () => {
@@ -774,4 +793,35 @@ describe("spec 187 F10 N3: a deferred pass that ends unpaid counts as unpaid", (
     expect([...arb.rows.values()][0]?.served).toBe(false);
     expect(await entry()).toBeUndefined();
   });
+
+  // Opus delta M1 at c36e29c: on the retry path (plan.mode "retry") the row
+  // settled on an earlier request and onSettled need not fire, so the guard
+  // is the plan's mode, not settledHere.
+  it("a retry of a settled payment adds nothing", async () => {
+    const { arb, send, entry, setOnce, sendLeaving } = await n3Setup();
+    const p = pay();
+    // Settled, never served: the client left (E5).
+    setOnce("leave");
+    await sendLeaving("/once", p);
+    expect(arb.ops("settle")).toHaveLength(1);
+    expect([...arb.rows.values()][0]?.served).toBe(false);
+    expect(await entry()).toBeUndefined();
+
+    // The retry of the same payment meets the origin's 404 (exit `pass`).
+    setOnce("404");
+    expect((await send("/once", undefined, p)).status).toBe(404);
+    expect(await entry()).toBeUndefined();
+
+    // The client leaves again on the next retry (exit `refuse`).
+    setOnce("leave");
+    await sendLeaving("/once", p);
+    expect(await entry()).toBeUndefined();
+
+    // A retry whose handler runs past its budget (the `late` exit).
+    setOnce("slow");
+    expect((await send("/once", undefined, p)).status).toBe(402);
+    expect(await entry()).toBeUndefined();
+    // No second settle: the payment moved once.
+    expect(arb.ops("settle")).toHaveLength(1);
+  }, 15_000);
 });

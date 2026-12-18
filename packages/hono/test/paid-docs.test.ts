@@ -101,7 +101,7 @@ it("F10: the docs say what a paid pass publishes", () => {
     "`path_class` is the first path segment",
     // Opus delta M1 on #28: only a definite refusal counts as unpaid.
     "settle refused with a definite answer",
-    "A pass whose payment settled, or\n  whose settle is in doubt, is never counted, even if its body is withheld.",
+    "A pass whose payment settled, now\n  or on an earlier request it retries, or whose settle is in doubt, is never\n  counted, even if its body is withheld.",
   ])
     expect(doc).toContain(point);
 });

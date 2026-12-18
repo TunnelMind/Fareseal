@@ -1766,6 +1766,10 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
       // Spec 187 F1/F3/F4: run the handler, hold its 2xx, settle, mark
       // `served`, and only then release (Rule A).
       const plan = rb.plan;
+      // N3 (Opus delta M1 at c36e29c on #28): a retry of a payment that
+      // settled on an earlier request. onSettled fires on that path only
+      // when a receipt is owed, so this, not settledHere, says money moved.
+      const paidBefore = plan.mode === "retry"; // the row settled on an earlier request
       // 7.3 206: Range and If-Range are stripped so the origin answers a full
       // 200, charged once.
       c.req.raw = withoutHeaders(c.req.raw, ["range", "if-range"]);
@@ -1781,13 +1785,15 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
         // F3: a handler slower than its budget gets response-too-large.
         await flow.abandon(plan);
         withhold(c, "response-too-large");
-        // N3: it ended unpaid, so it counts as an unpaid request.
-        recordUnpaid(
-          stats,
-          req,
-          decision.identity,
-          cfg.limits.agent_ledger_max,
-        );
+        // N3: it ended unpaid, so it counts as an unpaid request, unless
+        // the payment it retries already settled.
+        if (!paidBefore)
+          recordUnpaid(
+            stats,
+            req,
+            decision.identity,
+            cfg.limits.agent_ledger_max,
+          );
         return;
       }
       const origin = c.res;
@@ -1829,21 +1835,23 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
       );
       // N3: both end unpaid, so each counts as an unpaid request.
       if (f.kind === "pass") {
-        // the origin's non-2xx, uncharged
-        recordUnpaid(
-          stats,
-          req,
-          decision.identity,
-          cfg.limits.agent_ledger_max,
-        );
+        // the origin's non-2xx, uncharged (unless a retry of a settled payment)
+        if (!paidBefore)
+          recordUnpaid(
+            stats,
+            req,
+            decision.identity,
+            cfg.limits.agent_ledger_max,
+          );
         return;
       }
       if (f.kind === "refuse") {
         withhold(c, f.reason);
         // N3: only a request whose payment did not move counts as unpaid. A
         // settle that answered (onSettled fired) moved money, and one in
-        // doubt may have: both stay uncounted, as a paid pass is (H2).
-        if (!settledHere && f.reason !== "settle-unconfirmed")
+        // doubt may have: both stay uncounted, as a paid pass is (H2). So
+        // does a retry of a payment that settled on an earlier request.
+        if (!paidBefore && !settledHere && f.reason !== "settle-unconfirmed")
           recordUnpaid(
             stats,
             req,
