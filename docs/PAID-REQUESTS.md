@@ -247,13 +247,13 @@ no agent**:
   Two paid passes on one site, for one `path_class`, in the same second
   produce the same receipt, signature included, so the Conduct Log Commons
   stores them as one row. The public per-site `PASS_PAID` count is therefore
-  a lower bound. The exact count of x402 payments is on-chain, as transfers
-  to your `pay_to`; that count also includes transfers not made through
-  Fareseal and payments that settled without a pass. Your private paid
-  receipts hold one per settled payment only where you have turned them on
-  (they are off by default), except the gaps named under *Paid receipts*
-  below. A voucher pass is in neither: it makes no transfer and gets no paid
-  receipt.
+  a lower bound. The count of x402 payments is on-chain, as transfers to
+  your `pay_to`, and that count is an upper bound: it also includes
+  transfers not made through Fareseal and payments that settled without a
+  pass. Your private paid receipts hold one per settled payment only where
+  you have turned them on (they are off by default), except the gaps named
+  under *Paid receipts* below. A voucher pass is in neither: it makes no
+  transfer and gets no paid receipt.
 
 Receipts signed before this release stay as signed and still name the key.
 `SPOOF` is unchanged. `TOLL_IGNORED` and `VOUCHER_MISMATCH` change only as
