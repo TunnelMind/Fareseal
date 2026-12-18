@@ -86,7 +86,9 @@ counts retries this isolate entered from its own memory of a payment
 so neither the settle bucket nor the payer cooldown applies; only the
 arbiter's retry slot and the request-mismatch throttle bound them. A rate
 that keeps climbing is one client hammering lookup and the slot with one
-payment: no money is at risk, but it is load.
+payment: no money is at risk, but it is load. `settledNotServed` counts
+non-GET payments that settled and then lost the served mark: charged, not
+served, and with no paid receipt (see the gaps under *Paid receipts*).
 
 ### Limits and budgets
 
@@ -275,18 +277,23 @@ this release (Josh, 2026-12-18):
   counted as the unpaid request it was. A pass whose payment settled, now
   or on an earlier request it retries, or whose settle is in doubt, is never
   counted, even if its body is withheld.
-  <!-- DRAFT for Josh (Opus L1 on #28, Fable M2 on #29): the sentences below. -->
+  <!-- DRAFT for Josh (Opus L1 on #28, Fable M2 on #29, Fable L1-L2 and Opus L1, L3 on #29): the sentences below. -->
   A request refused before its handler runs (for example a payment already
   served, a nonce already used, or a retry over its limit) is counted as an
   unpaid request, whatever payment it carries: not counting it would let a
-  key hide its requests behind a payment that is already spent. One refusal
-  is not counted: where the settle is sent before the handler
-  (settle-then-serve, and every method but GET with an arbiter) and this
-  request's own settle answers that it cannot confirm it, the payment may
-  have gone through, so the request is left out, as a settle in doubt after
-  serve is. The same answer given from memory or a lookup, to a payment sent
-  again, is counted. A verifier that throws instead is answered by Rule B
-  before anything is counted, so that request is not counted either.
+  key hide its requests behind a payment that is already spent. Two
+  refusals are not counted, both where the settle is sent before the handler
+  (settle-then-serve, and every method but GET with an arbiter): this
+  request's own settle answers that it cannot confirm it, so the payment may
+  have gone through; or, with an arbiter, this request's own settle answers
+  `settled` and the served mark is then lost (a definite `already-served`),
+  so the payment did go through. Each is left out, as a settle in doubt
+  after serve is. The shipped Cloudflare verifier and the arbiter mark their
+  own settle's answer; a custom settling verifier must set `settleSent` (see
+  the hono README), or its refusal is counted. The same answer given from
+  memory or a lookup, with no new settle sent, is counted. A verifier that
+  throws instead is answered by Rule B before anything is counted, so that
+  request is not counted either.
   The Conduct Log Commons serves the snapshots three ways (the per-key agent
   record, the raw signed export and per-user-agent stats), and all three read
   the same `agents`, so none of them counts a paid pass. The report's
@@ -328,7 +335,7 @@ left on a paid pass. On a site whose first segment is a tenant, user or token
 all three off, and Fareseal holds no datastore of its own.
 
 - **Writer.** One `fareseal.paid_request/1` Signed Statement per settled
-  payment (COSE_Sign1, content type `application/vnd.tunnelmind.fareseal+json`),
+  payment, except the gaps named below <!-- DRAFT for Josh (Opus L2 on #30) --> (COSE_Sign1, content type `application/vnd.tunnelmind.fareseal+json`),
   signed with **the receipt key, never the site key** (constitution III.10).
   On Cloudflare the key is `FARESEAL_RECEIPT_KEY`; on Hono,
   `paidReceipts.key`. Either one equal to the site key, compared as decoded
@@ -341,6 +348,15 @@ all three off, and Fareseal holds no datastore of its own.
   the status the origin answered, which is the status the agent receives when
   the response is released (204 and 205 included). Never for a non-2xx or a
   failed settle.
+  <!-- DRAFT for Josh (Opus L1 on #29; Fable L1-L3 and Opus L1 on #30). -->
+  **Gap:** a non-GET (settle-then-serve) is withheld before its handler runs
+  when its settle answers `settled` and the served mark is then lost, so
+  there is no 2xx to name: **that payment has no paid receipt** (the format
+  requires the origin's 2xx), and, like every withheld request, no
+  `PASS_PAID`. The counter `settledNotServed` (in the object passed as
+  `arbiter.counters`) counts these per isolate. The payer was charged and
+  not served; the recourse is the retry limit's: the agent sends you the
+  transaction hash, you check the row, then refund off-path.
 - **A settle in doubt that lands later.** After a settle timeout the row is
   resolved by a later verify or lookup, and only that call carries
   `receipt_logged`. The isolate that made it owes the receipt and writes it

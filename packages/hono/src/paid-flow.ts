@@ -150,8 +150,9 @@ export interface Plan {
 
 export type Check =
   /**
-   * settleSent: this request's own settle call answered in doubt
-   * (settle-then-serve), so the money may have moved (Fable M2 on #29).
+   * settleSent: this request's own settle call answered (settle-then-serve),
+   * in doubt, or settled and then lost the served mark, so the money may
+   * have moved or did (Fable M2 on #29, Opus L1 on #29).
    */
   | { kind: "refuse"; reason: string; settleSent?: true }
   /** GET: run the handler, hold its answer, then `finish`. */
@@ -279,6 +280,13 @@ export interface PaidFlowCounters {
    * climbs here is a client hammering lookup/take with one payment.
    */
   rememberedRetries: number;
+  /**
+   * Spec 187 F10 (Fable L1 on #30): a non-GET whose own settle answered
+   * `settled` and whose served mark was then lost (a definite
+   * already-served). The payer was charged and not served, and no paid
+   * receipt or PASS_PAID is written for it; this is the operator's signal.
+   */
+  settledNotServed: number;
 }
 
 /** A zeroed PaidFlowCounters, to pass as `arbiter.counters` and read. */
@@ -288,6 +296,7 @@ export const newPaidFlowCounters = (): PaidFlowCounters => ({
   receiptsOwedWritten: 0,
   afterSettleFaults: 0,
   rememberedRetries: 0,
+  settledNotServed: 0,
 });
 
 export class PaidFlow {
@@ -669,7 +678,10 @@ export class PaidFlow {
       // withholds; only a throw or an unreadable answer still releases.
       if (a === "already-served") {
         phase.v = "retry-settled";
-        return refuse("already-served");
+        this.counters.settledNotServed += 1;
+        // This request's own settle moved the money (Opus L1 on #29): the
+        // refusal is flagged, so it is not counted under the key.
+        return { kind: "refuse", reason: "already-served", settleSent: true };
       }
       if (a !== "served") this.counters.afterSettleFaults += 1;
     } catch {

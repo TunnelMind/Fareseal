@@ -98,7 +98,8 @@ export interface ArbiterOptions {
   /**
    * The flow's per-isolate counters, filled in place: pass
    * newPaidFlowCounters() and read it (receiptsOwed, receiptsOwedWritten,
-   * rememberedRetries, afterSettleFaults, receiptLoggedFalse).
+   * rememberedRetries, afterSettleFaults, receiptLoggedFalse,
+   * settledNotServed).
    */
   counters?: PaidFlowCounters;
   /**
@@ -1467,11 +1468,13 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
     // The verify result for this request, kept for X-PAYMENT-RESPONSE.
     let payment: X402VerifyResult | undefined;
     // Spec 187 F10 (Fable M2 on #29): this request's own settle answered in
-    // doubt (settle-then-serve), so its money may have moved. Such a request
-    // is refused and left out of the per-key stats, as a settle in doubt
-    // after serve is (#28 N3). An in-doubt answer from memory or a lookup
-    // (a resend) is still counted, so no key can hide behind a payment.
-    let ownSettleDoubt = false;
+    // doubt (settle-then-serve), so its money may have moved; or, with an
+    // arbiter, it settled and then lost the served mark (Opus L1 on #29), so
+    // its money did move. Such a request is refused and left out of the
+    // per-key stats, as a settle in doubt after serve is (#28 N3). An
+    // in-doubt answer from memory or a lookup (a resend) is still counted,
+    // so no key can hide behind a payment.
+    let ownSettleRefused = false;
     rb.stamp = () => {
       try {
         // x402 v1 settlement receipt. A local-only verifier has no on-chain
@@ -1571,7 +1574,7 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
                       );
                       if (r.kind === "refuse") {
                         payment = { ok: false, payer: null, reason: r.reason };
-                        if (r.settleSent === true) ownSettleDoubt = true;
+                        if (r.settleSent === true) ownSettleRefused = true;
                         // Opus M1 on #25: answered error-only here, so these
                         // never count as a declined offer (no maze, II.5).
                         if (ARBITER_ERROR_ONLY.has(r.reason))
@@ -1623,7 +1626,7 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
                         (payment.reason === "settle-unconfirmed" ||
                           payment.reason === "no-transaction-id")
                       )
-                        ownSettleDoubt = true;
+                        ownSettleRefused = true;
                     } catch (err) {
                       // Rule B: a settling verifier may have sent its settle,
                       // so its throw is in doubt (error-only); a verify-only
@@ -1660,7 +1663,7 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
       ...spendDeps,
       ...(nowS !== undefined ? { nowS } : {}),
     });
-    if (!ownSettleDoubt)
+    if (!ownSettleRefused)
       record(stats, req, decision, cfg.limits.agent_ledger_max);
     if (decision.action === "pass" && decision.reason !== "paid")
       rb.passedEarly = true;
