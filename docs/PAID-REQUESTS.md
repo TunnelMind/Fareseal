@@ -234,14 +234,30 @@ no agent**:
   string, and the unchanged `fareseal verify` and the Conduct Log Commons
   ingest accept it). A bot's user agent would name the agent just as well.
 - `site`, `path_class`, `count` and the window stay. A paid pass resets the
-  agent's offer window first, so each `PASS_PAID` is `count: 1` over a
-  one-second window at the pass (the settle time, for a settled payment).
+  agent's offer window first, so each `PASS_PAID` is `count: 1`, never
+  counted with the offers before it. The window runs from the second the pass
+  was decided to the second its receipt is built. With settle-after-serve (an
+  arbiter, GET) both ends are the second the settle answered. With
+  settle-then-serve the window opens when the paid request arrives and closes
+  after the settle, so it spans the settle call, usually a second or a few. A
+  voucher pass has no settle and its window is the pass itself.
 
-What a reader can still draw: the second lines up with the on-chain transfer
+What a reader can still draw: the window lines up with the on-chain transfer
 to your `pay_to`, so the chain still shows which wallet paid your site, as it
-does with no Fareseal at all. The agent key no longer joins that. Receipts
-signed before this release stay as signed and still name the key. The other
-types (`TOLL_IGNORED`, `SPOOF`, `VOUCHER_MISMATCH`) are unchanged.
+does with no Fareseal at all. The `PASS_PAID` receipt no longer joins the agent
+key to that. Receipts signed before this release stay as signed and still name
+the key. The other types (`TOLL_IGNORED`, `SPOOF`, `VOUCHER_MISMATCH`) are
+unchanged.
+
+F10 changes only `PASS_PAID`. One other public channel still names the key:
+with the Cloudflare middleware's `snapshots` option on, each signed traffic
+snapshot (every 60 s by default) lists each agent it saw, by verified key
+(or by user agent for an unsigned one), with its running request count and
+sample paths per isolate. Paid requests are counted like any other (not
+marked as paid), and the Conduct Log Commons builds a per-key agent record
+from the snapshots. On a quiet site, a key's new request in the same minute
+as a transfer to your `pay_to` can still join the key to the wallet. With
+`snapshots` off, this channel is closed.
 
 ## Paid receipts (optional, off by default)
 

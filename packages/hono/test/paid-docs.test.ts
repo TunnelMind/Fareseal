@@ -83,6 +83,9 @@ it("F10: the docs say what a paid pass publishes", () => {
     '`ua: ""`',
     "`count: 1`",
     "x402-paid pass and a voucher pass alike",
+    "Receipts signed before this release stay as signed",
+    // The residual channel: snapshots still list agent keys (Opus on #28).
+    "F10 changes only `PASS_PAID`. One other public channel still names the key",
   ])
     expect(doc).toContain(point);
 });
