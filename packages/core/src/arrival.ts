@@ -86,6 +86,13 @@ export function keptFor(decision: {
   // ponytail: free-path /robots.txt also adds the UA to a capped robots set;
   // the kept vocabulary has no word for it, so it reads "no".
   if (decision.reason === "free-path") return "no";
+  // Spec 187 F10 H2, snapshot option (b) (Josh 2026-12-18): a paid or voucher
+  // pass is not kept at all, not even as a new entry with no requests. The
+  // per-key snapshot built from the ledger would otherwise give the key's
+  // requests per minute, and a wallet that pays more than once could be
+  // lined up with the key active in each of those minutes. These reasons
+  // occur only on a pass; that includes a deferred pass not yet settled.
+  if (decision.reason === "paid" || decision.reason === "voucher") return "no";
   if (
     decision.reason === "verified-search" ||
     decision.reason === "verified-preview"

@@ -221,6 +221,87 @@ Auth identity or a `Fareseal-Claim` token for paid requests.**
   answer still releases it (the point of no return). Another request with the
   same binding was served.
 
+## What a paid pass publishes (conduct receipts)
+
+With `report = true`, every paid pass emits one `PASS_PAID` conduct receipt,
+an x402-paid pass and a voucher pass alike, with or without an arbiter. Since
+spec 187 F10 (Q12 = (b), 2026-12-17) it is **a per-site paid count and names
+no agent**:
+
+- `agent_key: null` and `claimed_key: null`, even when the payer signed with
+  a verified Web Bot Auth key.
+- `ua: ""`, the empty string (never null: the receipt format requires a
+  string, and the unchanged `fareseal verify` and the Conduct Log Commons
+  ingest accept it). A bot's user agent would name the agent just as well.
+- `site`, `path_class`, `count` and the window stay. Each `PASS_PAID` is
+  `count: 1` over one second: the second its receipt is built, for a payer
+  with a verified key and a payer without one alike. With settle-after-serve
+  (an arbiter, GET) that is the second the settle answered; with
+  settle-then-serve it is the second after the payment was verified (and
+  settled, where the verifier settles); for a voucher pass it is the pass
+  itself. The window never comes from the agent's offer history, so its
+  shape does not say whether the payer signed with a key.
+
+Receipts signed before this release stay as signed and still name the key.
+`SPOOF` is unchanged. `TOLL_IGNORED` and `VOUCHER_MISMATCH` change only as
+described below, for a key that has paid.
+
+### What a reader can still draw
+
+The window lines up with the on-chain transfer to your `pay_to`, so the chain
+still shows which wallet paid your site, as it does with no Fareseal at all.
+Two channels that used to join an agent key to that payment are closed in
+this release (Josh, 2026-12-18):
+
+- **Later keyed receipts (fixed).** After a paid or voucher pass, a key's
+  toll window opens again at its first unpaid request, for the published
+  receipt and for the toll alike. Its next `TOLL_IGNORED` or
+  `VOUCHER_MISMATCH` starts its window there, never at the paid second; a
+  `VOUCHER_MISMATCH` with no unpaid request since the payment is dated from
+  its own request. And the maze now ends one toll window after the first
+  unpaid request for every key, so the end of a mazed run cannot give the
+  paid second either: a key that paid publishes exactly the keyed receipts
+  a key that never paid would publish for the same unpaid requests (a test
+  pins this). Before this release a key that paid was mazed until one
+  window after its payment. Windows for keys that never paid are unchanged.
+- **Signed traffic snapshots (fixed).** With the Cloudflare middleware's
+  `snapshots` option on, each signed snapshot (every 60 s by default) lists
+  each agent it saw, by verified key (or by user agent for an unsigned one),
+  with its running request count and up to 20 sample paths per isolate. A
+  paid or voucher pass is no longer counted there: it adds no request and no
+  path, and a key whose only requests were paid has no entry at all. A paid
+  request that ends unpaid (settle-after-serve with a non-2xx answer, a
+  settle refused with a definite answer, or a handler past its budget) is
+  counted as the unpaid request it was. A pass whose payment settled, now
+  or on an earlier request it retries, or whose settle is in doubt, is never
+  counted, even if its body is withheld.
+  The Conduct Log Commons serves the snapshots three ways (the per-key agent
+  record, the raw signed export and per-user-agent stats), and all three read
+  the same `agents`, so none of them counts a paid pass. The report's
+  `would_have_paid_usd` estimate now counts unpaid requests only. With
+  `snapshots` off, this channel is closed anyway.
+
+What remains, stated plainly:
+
+- **A keyed receipt close in time.** A key that is mazed and then pays to get
+  out leaves a `TOLL_IGNORED` naming it a few seconds before the
+  `PASS_PAID`; a key that pays and then lets the toll lapse at once leaves
+  one a few seconds after. On a site with few payers that is a strong hint.
+  It follows from publishing per-key unpaid conduct at all, and nothing here
+  ends it.
+- **The unpaid request just before a payment.** The usual x402 exchange is an
+  unpaid request (the 402 offer), then the paid one. The unpaid request is
+  still counted under the key, with its path, in that minute's snapshot. So
+  for an agent that asks before it pays, the snapshot still shows the key
+  active in the minute of the payment; a wallet that pays more than once
+  gives one such minute per payment. Only a coarser per-key snapshot would
+  end this, and that was not picked.
+
+One more operator note: `path_class` is the first path segment, chosen by
+the requester, up to 256 characters. After F10 it is the one free-text field
+left on a paid pass. On a site whose first segment is a tenant, user or token
+(`/alice/feed`), it can name the payer.
+
 ## Paid receipts (optional, off by default)
 
 `paidReceipts` turns on three hooks; tolling, settling and serving work with

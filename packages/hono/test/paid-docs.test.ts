@@ -72,3 +72,36 @@ it("F3: no after-stream settle exists, and the writer never emits authorized", (
     '"authorized"',
   );
 });
+
+it("F10: the docs say what a paid pass publishes", () => {
+  for (const doc of [read("docs/PAID-REQUESTS.md"), read("README.md")])
+    expect(doc).toContain("per-site paid count");
+  const doc = read("docs/PAID-REQUESTS.md");
+  for (const point of [
+    "## What a paid pass publishes (conduct receipts)",
+    "`agent_key: null` and `claimed_key: null`",
+    '`ua: ""`',
+    "`count: 1`",
+    "x402-paid pass and a voucher pass alike",
+    "Receipts signed before this release stay as signed",
+    // H1 and H2 fixed (Josh 2026-12-18); the residuals stay stated (L1,
+    // the unpaid request before a payment, L2).
+    "Later keyed receipts (fixed)",
+    "never at the paid second",
+    // Fable r2 N1 and N2: the maze ends one window after the first unpaid
+    // request for every key; SPOOF alone is unchanged.
+    "the maze now ends one toll window after the first\n  unpaid request for every key",
+    "`SPOOF` is unchanged. `TOLL_IGNORED` and `VOUCHER_MISMATCH` change only as\ndescribed below, for a key that has paid.",
+    "Signed traffic snapshots (fixed)",
+    "A\n  paid or voucher pass is no longer counted there",
+    "(the per-key agent\n  record, the raw signed export and per-user-agent stats)",
+    "A keyed receipt close in time",
+    "The unpaid request just before a payment",
+    "for a payer\n  with a verified key and a payer without one alike",
+    "`path_class` is the first path segment",
+    // Opus delta M1 on #28: only a definite refusal counts as unpaid.
+    "settle refused with a definite answer",
+    "A pass whose payment settled, now\n  or on an earlier request it retries, or whose settle is in doubt, is never\n  counted, even if its body is withheld.",
+  ])
+    expect(doc).toContain(point);
+});

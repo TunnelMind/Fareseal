@@ -194,4 +194,36 @@ describe("D-3 offer ledger", () => {
     expect(ledger.recordHeld("k", 1600, 1000)).toBe(3); // edge: 600 + 1000
     expect(ledger.recordHeld("k", 1601, 1000)).toBe(1);
   });
+
+  // Spec 187 F10 H1 (Josh 2026-12-18): the receipt window never starts at a
+  // paid second. For a key that has never paid it is windowStart, as before.
+  it("F10 H1: receiptWindowStart is windowStart for unpaid-only traffic", () => {
+    const ledger = new OfferLedger(10);
+    expect(ledger.receiptWindowStart("k")).toBeUndefined();
+    ledger.recordHeld("k", 50, 1000); // held-only: no offer window yet
+    expect(ledger.receiptWindowStart("k")).toBeUndefined();
+    for (const t of [100, 400, 900, 2500, 2600, 4000]) {
+      ledger.recordOffer("k", t, 1000);
+      expect(ledger.receiptWindowStart("k")).toBe(ledger.get("k")?.windowStart);
+    }
+    expect(ledger.receiptWindowStart("k")).toBe(4000); // rolled at 4000
+  });
+
+  it("F10 H1 + N1: after a payment the window, receipt and maze alike, opens at the next unpaid offer", () => {
+    const ledger = new OfferLedger(10);
+    ledger.recordOffer("k", 0, 1000);
+    ledger.recordPaid("k", 300);
+    // No offer since the payment: the receipt dates itself.
+    expect(ledger.receiptWindowStart("k")).toBeUndefined();
+    ledger.recordOffer("k", 700, 1000);
+    ledger.recordOffer("k", 800, 1000);
+    expect(ledger.receiptWindowStart("k")).toBe(700);
+    // Fable N1: the toll window opens there too, not at the payment, so the
+    // maze ends one window after the first unpaid offer, as for a key that
+    // never paid.
+    expect(ledger.get("k")?.windowStart).toBe(700);
+    expect(ledger.exhausted("k", 900, 1000, 2)).toBe(true);
+    expect(ledger.exhausted("k", 1301, 1000, 2)).toBe(true);
+    expect(ledger.exhausted("k", 1701, 1000, 2)).toBe(false);
+  });
 });

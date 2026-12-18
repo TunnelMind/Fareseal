@@ -116,7 +116,17 @@ describe("spec 187 F1: PASS_PAID only after a settled answer", () => {
     expect(r2.status).toBe(200);
     const paid = await paidReceipts();
     expect(paid).toHaveLength(1);
-    expect(paid[0]?.agent_key).toBe(bot.jwk.x);
+    // Spec 187 F10: the settle-after-serve PASS_PAID names no agent either,
+    // and its window is count 1 at the settle time (never from the ledger).
+    expect(paid[0]).toMatchObject({
+      agent_key: null,
+      claimed_key: null,
+      ua: "",
+      count: 1,
+      window_start: new Date(NOW * 1000).toISOString(),
+      window_end: new Date(NOW * 1000).toISOString(),
+    });
+    expect(JSON.stringify(paid[0])).not.toContain(bot.jwk.x);
   });
 
   it("a non-2xx answer emits no PASS_PAID", async () => {
@@ -645,4 +655,173 @@ describe("spec 187 Fable M3 / Opus L4 on #25: the request signal", () => {
       }),
     ).toThrow(/requestSignal/);
   });
+});
+
+// Spec 187 F10 N3 (Fable r2 on #28; Opus delta M1): a deferred paid pass is
+// left out of the per-key stats at decide(). When it ends unpaid (the
+// handler runs past its budget, the origin answers non-2xx, or the settle is
+// refused with a definite answer) it is counted as the unpaid request it was.
+// A pass whose payment settled, or whose settle is in doubt, is never
+// counted, even when its body is withheld: that would put a paid request
+// back in the key's snapshot entry (H2).
+describe("spec 187 F10 N3: a deferred pass that ends unpaid counts as unpaid", () => {
+  async function n3Setup() {
+    const bot = await makeAgent();
+    const secret = generateSecretKey();
+    const arb = new FakeArbiter();
+    let abort: AbortController | null = null;
+    const app = new Hono();
+    app.use(
+      fareseal({
+        clientIp: () => "198.51.100.9", // required in arbiter mode
+        config: CFG,
+        siteKeys: { secret, pub: await publicKeyOf(secret) },
+        fetchDirectory: dirWith(bot.jwk),
+        nowS: () => NOW,
+        x402: { buildOffer, verifyProof, settles: true },
+        arbiter: {
+          client: arb.client,
+          verifyLocal: verifyProof,
+          requestSignal: "fires-on-disconnect",
+          handlerBudgetMs: 1_000,
+        },
+      }),
+    );
+    app.get("/missing", () => new Response("gone", { status: 404 }));
+    app.get("/slow", async () => {
+      await new Promise((r) => setTimeout(r, 1_200));
+      return new Response("late");
+    });
+    // The client leaves while the handler runs (E5's abort-in-handler).
+    app.get("/leave", () => {
+      abort?.abort();
+      return new Response("paid content");
+    });
+    // One path for the retry case: what its handler does is set per request.
+    let onceMode: "leave" | "404" | "slow" = "leave";
+    app.get("/once", async () => {
+      if (onceMode === "404") return new Response("gone", { status: 404 });
+      if (onceMode === "slow") {
+        await new Promise((r) => setTimeout(r, 1_200));
+        return new Response("late");
+      }
+      abort?.abort();
+      return new Response("paid content");
+    });
+    app.all("*", () => new Response("paid content"));
+    const wba = await signedRequest(bot, { expires: NOW + 300 });
+    const send = async (path: string, signal?: AbortSignal, xPayment = pay()) =>
+      app.request(`http://example.com${path}`, {
+        headers: {
+          "user-agent": "curl/8.7.1",
+          accept: "*/*",
+          signature: wba.signature,
+          "signature-input": wba.signatureInput,
+          "signature-agent": wba.signatureAgent,
+          "x-payment": xPayment,
+        },
+        ...(signal ? { signal } : {}),
+      });
+    const entry = async () => {
+      const r = await app.request("http://example.com/_fareseal/report", {
+        headers: { authorization: "Bearer sekrit" },
+      });
+      const body = (await r.json()) as {
+        agents: { key: string; requests: number; paths: string[] }[];
+      };
+      return body.agents.find((a) => a.key === bot.jwk.x);
+    };
+    const leave = async () => {
+      abort = new AbortController();
+      await send("/leave", abort.signal).catch(() => {});
+      abort = null;
+    };
+    const setOnce = (m: "leave" | "404" | "slow") => {
+      onceMode = m;
+    };
+    const sendLeaving = async (path: string, xPayment: string) => {
+      abort = new AbortController();
+      await send(path, abort.signal, xPayment).catch(() => {});
+      abort = null;
+    };
+    return { arb, send, entry, leave, setOnce, sendLeaving };
+  }
+
+  it("non-2xx, a definite settle refusal and a late handler are counted; a settled pass is not", async () => {
+    const { arb, send, entry } = await n3Setup();
+    // A settled pass: paid, so not in the per-key stats (H2).
+    expect((await send("/paid")).status).toBe(200);
+    expect(await entry()).toBeUndefined();
+
+    // The origin's non-2xx: uncharged, counted as unpaid.
+    expect((await send("/missing")).status).toBe(404);
+    expect(await entry()).toMatchObject({ requests: 1, paths: ["/missing"] });
+
+    // A settle refused with a definite answer (the authorization expired):
+    // no money moved, counted.
+    arb.queue("settle", { status: "ok", data: { answer: "expired" } });
+    expect((await send("/article")).status).toBe(402);
+    expect(await entry()).toMatchObject({
+      requests: 2,
+      paths: ["/missing", "/article"],
+    });
+
+    // A handler past its budget (response-too-large): unpaid, counted.
+    expect((await send("/slow")).status).toBe(402);
+    expect(await entry()).toMatchObject({
+      requests: 3,
+      paths: ["/missing", "/article", "/slow"],
+    });
+
+    // Another settled pass still adds nothing.
+    expect((await send("/paid")).status).toBe(200);
+    expect(await entry()).toMatchObject({ requests: 3 });
+  }, 15_000);
+
+  it("a settle in doubt (settle-unconfirmed) adds nothing", async () => {
+    const { arb, send, entry } = await n3Setup();
+    arb.queue("settle", { status: "error" });
+    expect((await send("/article")).status).toBe(402);
+    expect(await entry()).toBeUndefined();
+  });
+
+  it("settled, then the client left before the release (retry-error), adds nothing", async () => {
+    const { arb, entry, leave } = await n3Setup();
+    await leave();
+    // The payment settled once and the body was never served.
+    expect(arb.ops("settle")).toHaveLength(1);
+    expect([...arb.rows.values()][0]?.served).toBe(false);
+    expect(await entry()).toBeUndefined();
+  });
+
+  // Opus delta M1 at c36e29c: on the retry path (plan.mode "retry") the row
+  // settled on an earlier request and onSettled need not fire, so the guard
+  // is the plan's mode, not settledHere.
+  it("a retry of a settled payment adds nothing", async () => {
+    const { arb, send, entry, setOnce, sendLeaving } = await n3Setup();
+    const p = pay();
+    // Settled, never served: the client left (E5).
+    setOnce("leave");
+    await sendLeaving("/once", p);
+    expect(arb.ops("settle")).toHaveLength(1);
+    expect([...arb.rows.values()][0]?.served).toBe(false);
+    expect(await entry()).toBeUndefined();
+
+    // The retry of the same payment meets the origin's 404 (exit `pass`).
+    setOnce("404");
+    expect((await send("/once", undefined, p)).status).toBe(404);
+    expect(await entry()).toBeUndefined();
+
+    // The client leaves again on the next retry (exit `refuse`).
+    setOnce("leave");
+    await sendLeaving("/once", p);
+    expect(await entry()).toBeUndefined();
+
+    // A retry whose handler runs past its budget (the `late` exit).
+    setOnce("slow");
+    expect((await send("/once", undefined, p)).status).toBe(402);
+    expect(await entry()).toBeUndefined();
+    // No second settle: the payment moved once.
+    expect(arb.ops("settle")).toHaveLength(1);
+  }, 15_000);
 });

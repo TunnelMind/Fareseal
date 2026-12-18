@@ -24,7 +24,7 @@ No hosted service. No database. No telemetry. MIT.
 | 4 | forged signature | maze |
 | 5 | valid voucher | pass, re-signed voucher with one credit less |
 | 6 | valid x402 payment | pass |
-| 7 | ignored ≥ `offer_grace` offers in the window | maze (a later payment un-mazes: the exit is always open) |
+| 7 | ignored ≥ `offer_grace` offers in the window | maze (a later payment un-mazes: the exit is always open; after it, the window opens again at the next unpaid request, so the maze ends one `toll.window` after that request, as for any key) |
 | 8 | otherwise | `402` with a machine-readable offer |
 
 The offer always precedes the consequence, and a human is never tolled — a
@@ -104,6 +104,11 @@ curl -H "Authorization: Bearer choose-a-secret" http://localhost:8787/_fareseal/
 
 The endpoint returns 404 until `report_token` is set, and 401 on a wrong
 bearer.
+
+Paid and voucher passes are not counted in `agents` (spec 187 F10), so
+`requests` and `would_have_paid_usd` cover unpaid requests only, and the
+signed snapshots built from this report carry no paid traffic. Each paid
+pass still emits its `PASS_PAID` receipt when `report = true`.
 
 ## Turning on the toll
 
@@ -318,6 +323,15 @@ naming that key, not of that key's conduct. Spoofs are therefore aggregated:
 one `SPOOF` receipt per claimed key per 60 s window, with `count` holding the
 number of spoofs and `ua` cut to 128 characters with control characters
 stripped.
+
+A `PASS_PAID` receipt (a paid pass, x402 or voucher) is a per-site paid count
+and names no agent: `agent_key` and `claimed_key` are `null` and `ua` is `""`,
+with `count: 1` over the one second the receipt is built in. The format is
+the same, so older verifiers accept it. A key's later keyed receipts never
+carry the paid second, and the signed snapshots do not count paid passes. A
+keyed receipt close in time and the unpaid request just before a payment can
+still hint at the payer:
+[docs/PAID-REQUESTS.md](docs/PAID-REQUESTS.md#what-a-reader-can-still-draw).
 
 Verify one on an air-gapped machine — only the receipt and the site's public
 key are needed. The CLI is not published; run it from a checkout after
