@@ -243,6 +243,13 @@ no agent**:
   settled, where the verifier settles); for a voucher pass it is the pass
   itself. The window never comes from the agent's offer history, so its
   shape does not say whether the payer signed with a key.
+- **The per-site count is a lower bound.** <!-- DRAFT for Josh (Fable L5 on data-api#209). -->
+  Two paid passes on one site, for one `path_class`, in the same second
+  produce the same receipt, signature included, so the Conduct Log Commons
+  stores them as one row. The public per-site `PASS_PAID` count is therefore
+  a lower bound. The exact count of payments is on-chain, and in the
+  seller's private paid receipts where those are on (one per settled
+  payment, except the gaps named under *Paid receipts* below).
 
 Receipts signed before this release stay as signed and still name the key.
 `SPOOF` is unchanged. `TOLL_IGNORED` and `VOUCHER_MISMATCH` change only as
