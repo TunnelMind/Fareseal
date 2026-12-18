@@ -221,6 +221,28 @@ Auth identity or a `Fareseal-Claim` token for paid requests.**
   answer still releases it (the point of no return). Another request with the
   same binding was served.
 
+## What a paid pass publishes (conduct receipts)
+
+With `report = true`, every paid pass emits one `PASS_PAID` conduct receipt,
+an x402-paid pass and a voucher pass alike, with or without an arbiter. Since
+spec 187 F10 (Q12 = (b), 2026-12-17) it is **a per-site paid count and names
+no agent**:
+
+- `agent_key: null` and `claimed_key: null`, even when the payer signed with
+  a verified Web Bot Auth key.
+- `ua: ""`, the empty string (never null: the receipt format requires a
+  string, and the unchanged `fareseal verify` and the Conduct Log Commons
+  ingest accept it). A bot's user agent would name the agent just as well.
+- `site`, `path_class`, `count` and the window stay. A paid pass resets the
+  agent's offer window first, so each `PASS_PAID` is `count: 1` over a
+  one-second window at the pass (the settle time, for a settled payment).
+
+What a reader can still draw: the second lines up with the on-chain transfer
+to your `pay_to`, so the chain still shows which wallet paid your site, as it
+does with no Fareseal at all. The agent key no longer joins that. Receipts
+signed before this release stay as signed and still name the key. The other
+types (`TOLL_IGNORED`, `SPOOF`, `VOUCHER_MISMATCH`) are unchanged.
+
 ## Paid receipts (optional, off by default)
 
 `paidReceipts` turns on three hooks; tolling, settling and serving work with

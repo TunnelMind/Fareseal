@@ -9,6 +9,7 @@ import {
   decodeVoucher,
   generateSecretKey,
   publicKeyOf,
+  receiptFactsFor,
   spendVoucher,
   toBase64Url,
 } from "@tunnelmindai/fareseal-core";
@@ -270,6 +271,40 @@ describe("AC-6.1 golden output - exact verify stdout and exit code", () => {
     );
     expect(result.code).toBe(0);
   });
+
+  // Spec 187 F10: a paid pass's PASS_PAID names no agent and carries an
+  // empty ua. The CLI is unchanged and must still PASS both kinds.
+  for (const reason of ["paid", "voucher"] as const) {
+    it(`F10 ${reason} PASS_PAID: no agent key, empty ua`, async () => {
+      const site = await fixedSite();
+      const facts = receiptFactsFor(
+        {
+          action: "pass",
+          reason,
+          identity: { kind: "agent", agentKey: "k" },
+        },
+        { userAgent: "PayingBot/2.0", path: "/a" },
+        { count: 1, windowStartS: NOW, windowEndS: NOW },
+      );
+      if (!facts) throw new Error("no facts");
+      const receipt = await buildReceipt(facts, site);
+      expect(receipt).toMatchObject({
+        agent_key: null,
+        claimed_key: null,
+        ua: "",
+        count: 1,
+      });
+      const result = await verifyBody(JSON.stringify(receipt), site.pub);
+      expect(result.stdout).toBe(
+        "schema: PASS\n" +
+          "canonical form: PASS\n" +
+          "signature: PASS\n" +
+          "key not bound to a domain\n" +
+          "PASS\n",
+      );
+      expect(result.code).toBe(0);
+    });
+  }
 
   it("lone surrogate", async () => {
     const site = await fixedSite();

@@ -240,13 +240,19 @@ export function receiptFactsFor(
     case "pass":
       if (decision.reason !== "paid" && decision.reason !== "voucher")
         return null;
+      // Spec 187 F10 (Q12 = (b), Josh 2026-12-17): a paid pass, x402 or
+      // voucher alike, publishes a per-site paid count and names no agent.
+      // The agent key would join the agent to the payer wallet and the site
+      // through the chain's public transfer to the site's payTo; the user
+      // agent would re-draw the same link, so it goes too. ua stays a string
+      // (the empty one), never null: verifyReceipt and the Commons ingest
+      // require one. The window is untouched: recordPaid resets it before
+      // this runs, so a paid pass is always count 1.
       return {
         type: "PASS_PAID",
-        agentKey:
-          decision.identity?.kind === "agent"
-            ? decision.identity.agentKey
-            : null,
         ...base,
+        agentKey: null,
+        ua: "",
       };
     default:
       return null;

@@ -72,3 +72,17 @@ it("F3: no after-stream settle exists, and the writer never emits authorized", (
     '"authorized"',
   );
 });
+
+it("F10: the docs say what a paid pass publishes", () => {
+  for (const doc of [read("docs/PAID-REQUESTS.md"), read("README.md")])
+    expect(doc).toContain("per-site paid count");
+  const doc = read("docs/PAID-REQUESTS.md");
+  for (const point of [
+    "## What a paid pass publishes (conduct receipts)",
+    "`agent_key: null` and `claimed_key: null`",
+    '`ua: ""`',
+    "`count: 1`",
+    "x402-paid pass and a voucher pass alike",
+  ])
+    expect(doc).toContain(point);
+});

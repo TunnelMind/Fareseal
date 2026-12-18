@@ -254,8 +254,15 @@ describe("receiptFactsFor - decisions map to receipt facts", () => {
 
   it("strips control characters from the UA on every receipt type", () => {
     const dirty = { userAgent: "Bo\u0000t\r\n/1.0\u0007", path: "/a/b" };
+    // PASS_PAID publishes no UA at all (F10, below), so the UA-bearing
+    // types stand in for it here.
     const decisions: Decision[] = [
-      { action: "pass", reason: "paid", identity: agentIdentity },
+      {
+        action: "reject",
+        status: 403,
+        reason: "mismatch",
+        identity: agentIdentity,
+      },
       {
         action: "consequence",
         reason: "toll-ignored",
@@ -265,6 +272,87 @@ describe("receiptFactsFor - decisions map to receipt facts", () => {
     for (const decision of decisions) {
       expect(receiptFactsFor(decision, dirty, window)?.ua).toBe("Bot/1.0");
     }
+  });
+});
+
+// Spec 187 F10 (Q12 = (b), Josh 2026-12-17): a paid pass's PASS_PAID is a
+// per-site paid count. It names no agent (agent_key and claimed_key null) and
+// carries no user agent (ua ""), for an x402-paid and a voucher pass alike.
+describe("spec 187 F10 - PASS_PAID names no agent", () => {
+  const agentIdentity = { kind: "agent" as const, agentKey: "k" };
+  const req = { userAgent: "PayingBot/2.0", path: "/articles/42" };
+  // What hono hands over after recordPaid: one request, a one-second window.
+  const window = { count: 1, windowStartS: NOW, windowEndS: NOW };
+  const paidPasses: Array<[string, Decision]> = [
+    ["x402-paid", { action: "pass", reason: "paid", identity: agentIdentity }],
+    ["voucher", { action: "pass", reason: "voucher", identity: agentIdentity }],
+  ];
+
+  for (const [name, decision] of paidPasses) {
+    it(`${name} pass: facts carry no agent key and an empty ua`, () => {
+      const facts = receiptFactsFor(decision, req, window);
+      expect(facts).toEqual({
+        type: "PASS_PAID",
+        agentKey: null,
+        ua: "",
+        path: "/articles/42",
+        ...window,
+      });
+    });
+
+    it(`${name} pass: the signed receipt is a per-site count that verifies`, async () => {
+      const site = await makeSite();
+      const facts = receiptFactsFor(decision, req, window);
+      if (!facts) throw new Error("no facts");
+      const receipt = await buildReceipt(facts, site);
+      expect(receipt).toMatchObject({
+        type: "PASS_PAID",
+        site: toBase64Url(site.pub),
+        agent_key: null,
+        claimed_key: null,
+        ua: "",
+        path_class: "/articles",
+        count: 1,
+        window_start: new Date(NOW * 1000).toISOString(),
+        window_end: new Date(NOW * 1000).toISOString(),
+      });
+      // The format is unchanged: the unchanged verifier accepts it.
+      expect(await verifyReceipt(receipt, site.pub)).toEqual({ ok: true });
+    });
+  }
+
+  it("non-paid types keep their key and ua", () => {
+    const tollIgnored = receiptFactsFor(
+      {
+        action: "consequence",
+        reason: "toll-ignored",
+        identity: agentIdentity,
+      },
+      req,
+      window,
+    );
+    expect(tollIgnored).toMatchObject({ agentKey: "k", ua: "PayingBot/2.0" });
+    const mismatch = receiptFactsFor(
+      {
+        action: "reject",
+        status: 403,
+        reason: "mismatch",
+        identity: agentIdentity,
+      },
+      req,
+      window,
+    );
+    expect(mismatch).toMatchObject({ agentKey: "k", ua: "PayingBot/2.0" });
+    const spoof = receiptFactsFor(
+      {
+        action: "consequence",
+        reason: "spoof",
+        identity: { kind: "spoofer", claimedKey: "c", claimedKeyId: "id" },
+      },
+      req,
+      window,
+    );
+    expect(spoof).toMatchObject({ claimedKey: "c", ua: "PayingBot/2.0" });
   });
 });
 

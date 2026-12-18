@@ -4,18 +4,19 @@
 import { buildOffer, verifyProof } from "@tunnelmindai/fareseal-adapter-x402";
 import {
   generateSecretKey,
+  mintVoucher,
   publicKeyOf,
   type Receipt,
   ReceiptReporter,
 } from "@tunnelmindai/fareseal-core";
 import { Hono } from "hono";
 import { describe, expect, it, vi } from "vitest";
+import { NOW, PAY_TO } from "../../adapter-x402/test/fixtures/payment.js";
 import {
-  NOW,
-  PAY_TO,
-  validPayment,
-} from "../../adapter-x402/test/fixtures/payment.js";
-import { dirWith, makeAgent } from "../../core/test/fixtures/wba.js";
+  dirWith,
+  makeAgent,
+  signedRequest,
+} from "../../core/test/fixtures/wba.js";
 import { fareseal } from "../src/index.js";
 
 const LONG_PATH = `/${"p".repeat(1000)}`;
@@ -84,17 +85,28 @@ describe("B004 bounded memory", () => {
       }),
     );
     app.get("*", (c) => c.text("content"));
-    // A paid request emits its receipt immediately. (SPOOF receipts are
-    // aggregated per window and cut tighter, to 128: spoof-aggregate.test.ts.)
+    // A voucher bound to another key is rejected and its receipt emitted
+    // immediately. (SPOOF receipts are aggregated per window and cut tighter,
+    // to 128: spoof-aggregate.test.ts. PASS_PAID carries no UA at all since
+    // spec 187 F10, so it cannot stand in here.)
+    const other = await makeAgent();
+    const stolen = await mintVoucher(
+      { agentKey: other.jwk.x, credits: 1, expiresS: NOW + 3600, nowS: NOW },
+      secret,
+    );
+    const wba = await signedRequest(agent);
     await app.request(`http://example.com${LONG_PATH}`, {
       headers: {
         "user-agent": `curl/8.7.1 ${"u".repeat(1000)}`,
         accept: "*/*",
-        "x-payment": validPayment(),
+        signature: wba.signature,
+        "signature-input": wba.signatureInput,
+        "signature-agent": wba.signatureAgent,
+        "fareseal-voucher": stolen,
       },
     });
     await vi.waitFor(() => expect(enqueued).toHaveLength(1));
-    expect(enqueued[0]?.type).toBe("PASS_PAID");
+    expect(enqueued[0]?.type).toBe("VOUCHER_MISMATCH");
     // receipts keep only the first segment, cut from the 256-char path
     expect(enqueued[0]?.path_class).toBe(LONG_PATH.slice(0, 256));
     expect(enqueued[0]?.ua.length).toBe(512);

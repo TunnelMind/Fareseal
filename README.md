@@ -319,6 +319,12 @@ one `SPOOF` receipt per claimed key per 60 s window, with `count` holding the
 number of spoofs and `ua` cut to 128 characters with control characters
 stripped.
 
+A `PASS_PAID` receipt (a paid pass, x402 or voucher) is a per-site paid count
+and names no agent: `agent_key` and `claimed_key` are `null` and `ua` is `""`,
+with `count: 1` and a one-second window at the pass. The format is the same,
+so older verifiers accept it. Why, and what a reader can still draw:
+[docs/PAID-REQUESTS.md](docs/PAID-REQUESTS.md#what-a-paid-pass-publishes-conduct-receipts).
+
 Verify one on an air-gapped machine — only the receipt and the site's public
 key are needed. The CLI is not published; run it from a checkout after
 `pnpm install && pnpm build`:

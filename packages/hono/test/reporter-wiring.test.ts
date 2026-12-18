@@ -125,6 +125,91 @@ describe("receipt emission wiring", () => {
     expect(batches[0]?.map((r) => r.type)).toEqual(["PASS_PAID"]);
   });
 
+  // Spec 187 F10 (Q12 = (b), Josh 2026-12-17): a paid pass, x402 or voucher,
+  // publishes a per-site paid count with no agent key and no user agent. The
+  // window stays as it was: recordPaid resets the agent's offer window before
+  // the receipt is built, so each PASS_PAID is count 1 over a one-second
+  // window at the pass, and never shares a window with the offers before it.
+  it("F10: x402-paid and voucher PASS_PAID name no agent; recordPaid resets the window", async () => {
+    const { app, site, agent, reporter, batches, clock } = await setup();
+    const asAgent = async (extra: Record<string, string> = {}) => {
+      const wba = await signedRequest(agent, {
+        created: clock.now,
+        expires: clock.now + 60,
+      });
+      return app.request("http://example.com/article/7", {
+        headers: {
+          "user-agent": "PayingBot/2.0 (+https://bot.example)",
+          accept: "*/*",
+          signature: wba.signature,
+          "signature-input": wba.signatureInput,
+          "signature-agent": wba.signatureAgent,
+          ...extra,
+        },
+      });
+    };
+    const iso = (s: number) => new Date(s * 1000).toISOString();
+    const lastPaid = async () => {
+      await vi.waitFor(() => expect(reporter.queued).toBe(1));
+      await reporter.flush();
+      const receipt = batches.at(-1)?.[0];
+      if (!receipt) throw new Error("no receipt");
+      return receipt;
+    };
+
+    // Two unpaid offers open the agent's window at NOW with count 2 (under
+    // the default grace of 3, so no receipt of their own).
+    for (let i = 0; i < 2; i++) expect((await asAgent()).status).toBe(402);
+    expect(reporter.queued).toBe(0);
+
+    // x402-paid pass, 30 s later.
+    clock.now = NOW + 30;
+    expect((await asAgent({ "x-payment": validPayment() })).status).toBe(200);
+    const paid = await lastPaid();
+    expect(paid).toMatchObject({
+      type: "PASS_PAID",
+      agent_key: null,
+      claimed_key: null,
+      ua: "",
+      path_class: "/article",
+      // Without the reset this would be count 2 from NOW.
+      count: 1,
+      window_start: iso(NOW + 30),
+      window_end: iso(NOW + 30),
+    });
+    expect(await verifyReceipt(paid, site.pub)).toEqual({ ok: true });
+
+    // Two more offers, then a voucher pass bound to the agent's own key.
+    clock.now = NOW + 40;
+    for (let i = 0; i < 2; i++) expect((await asAgent()).status).toBe(402);
+    clock.now = NOW + 50;
+    const voucher = await mintVoucher(
+      {
+        agentKey: agent.jwk.x,
+        credits: 3,
+        expiresS: clock.now + 3600,
+        nowS: clock.now,
+      },
+      site.secret,
+    );
+    expect((await asAgent({ "fareseal-voucher": voucher })).status).toBe(200);
+    const spent = await lastPaid();
+    expect(spent).toMatchObject({
+      type: "PASS_PAID",
+      agent_key: null,
+      claimed_key: null,
+      ua: "",
+      path_class: "/article",
+      count: 1,
+      window_start: iso(NOW + 50),
+      window_end: iso(NOW + 50),
+    });
+    expect(await verifyReceipt(spent, site.pub)).toEqual({ ok: true });
+    // Nothing in either receipt names the agent.
+    for (const r of [paid, spent])
+      expect(JSON.stringify(r)).not.toContain(agent.jwk.x);
+  });
+
   // R005: a held early-payment repeat writes a ledger entry with no offer
   // window. It must not date a later receipt. A held repeat is an offer and
   // emits no receipt itself, so the receipt read here is the key's next
