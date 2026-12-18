@@ -117,7 +117,7 @@ describe("spec 187 F1: PASS_PAID only after a settled answer", () => {
     const paid = await paidReceipts();
     expect(paid).toHaveLength(1);
     // Spec 187 F10: the settle-after-serve PASS_PAID names no agent either,
-    // and recordPaid has just reset the window: count 1 at the settle time.
+    // and its window is count 1 at the settle time (never from the ledger).
     expect(paid[0]).toMatchObject({
       agent_key: null,
       claimed_key: null,

@@ -14,8 +14,11 @@ import {
 import { Hono } from "hono";
 import { describe, expect, it, vi } from "vitest";
 import {
+  makeAuth,
   NOW,
   PAY_TO,
+  payment,
+  signAuth,
   validPayment,
 } from "../../adapter-x402/test/fixtures/payment.js";
 import {
@@ -126,11 +129,11 @@ describe("receipt emission wiring", () => {
   });
 
   // Spec 187 F10 (Q12 = (b), Josh 2026-12-17): a paid pass, x402 or voucher,
-  // publishes a per-site paid count with no agent key and no user agent. The
-  // window stays as it was: recordPaid resets the agent's offer window before
-  // the receipt is built, so each PASS_PAID is count 1 over a one-second
-  // window at the pass, and never shares a window with the offers before it.
-  it("F10: x402-paid and voucher PASS_PAID name no agent; recordPaid resets the window", async () => {
+  // publishes a per-site paid count with no agent key and no user agent.
+  // Its window never comes from the ledger (Fable M1 on #28): count 1 over
+  // the one second the receipt is built in, never counted with the offers
+  // before it.
+  it("F10: x402-paid and voucher PASS_PAID name no agent; count 1 after offers", async () => {
     const { app, site, agent, reporter, batches, clock } = await setup();
     const asAgent = async (extra: Record<string, string> = {}) => {
       const wba = await signedRequest(agent, {
@@ -172,7 +175,7 @@ describe("receipt emission wiring", () => {
       claimed_key: null,
       ua: "",
       path_class: "/article",
-      // Without the reset this would be count 2 from NOW.
+      // The two offers before it are not counted, and do not date it.
       count: 1,
       window_start: iso(NOW + 30),
       window_end: iso(NOW + 30),
@@ -208,6 +211,178 @@ describe("receipt emission wiring", () => {
     // Nothing in either receipt names the agent.
     for (const r of [paid, spent])
       expect(JSON.stringify(r)).not.toContain(agent.jwk.x);
+  });
+
+  // L3 (Fable on #28): an unkeyed payer's PASS_PAID, on the hono path.
+  it("F10: an unkeyed payer's PASS_PAID names no agent and is count 1 at the pass", async () => {
+    const { app, site, reporter, batches } = await setup();
+    const r = await app.request("http://example.com/article/9", {
+      headers: {
+        "user-agent": "AnonPayer/1.0",
+        accept: "*/*",
+        "x-payment": validPayment(),
+      },
+    });
+    expect(r.status).toBe(200);
+    await vi.waitFor(() => expect(reporter.queued).toBe(1));
+    await reporter.flush();
+    const receipt = batches[0]?.[0];
+    if (!receipt) throw new Error("no receipt");
+    const nowIso = new Date(NOW * 1000).toISOString();
+    expect(receipt).toMatchObject({
+      type: "PASS_PAID",
+      agent_key: null,
+      claimed_key: null,
+      ua: "",
+      path_class: "/article",
+      count: 1,
+      window_start: nowIso,
+      window_end: nowIso,
+    });
+    expect(await verifyReceipt(receipt, site.pub)).toEqual({ ok: true });
+  });
+
+  // M1 and L3 (Fable on #28): with the real clock (no injected nowS) and a
+  // verifier that takes over a second, a keyed and an unkeyed payer get the
+  // same window shape: one second, when the receipt is built, after the
+  // verify. Before M1 a keyed payer's window opened at the request's arrival,
+  // which told a reader that payer had signed with a key.
+  it("F10 M1: real clock, slow verifier: keyed and unkeyed payers get the same one-second window", async () => {
+    const secret = generateSecretKey();
+    const site: SiteKeyPair = { secret, pub: await publicKeyOf(secret) };
+    const batches: Receipt[][] = [];
+    const reporter = new ReceiptReporter({
+      url: "https://log.test/ingest",
+      autoFlush: false,
+      fetchFn: (async (_url: RequestInfo | URL, init?: RequestInit) => {
+        batches.push(
+          (JSON.parse(init?.body as string) as { receipts: Receipt[] })
+            .receipts,
+        );
+        return new Response("", { status: 200 });
+      }) as typeof fetch,
+    });
+    const agent = await makeAgent();
+    const app = new Hono();
+    app.use(
+      fareseal({
+        config: CFG,
+        siteKeys: site,
+        reporter,
+        x402: {
+          buildOffer,
+          verifyProof: async (...args: Parameters<typeof verifyProof>) => {
+            await new Promise((r) => setTimeout(r, 1100));
+            return verifyProof(...args);
+          },
+        },
+        fetchDirectory: dirWith(agent.jwk),
+        // no nowS: the real clock
+      }),
+    );
+    app.get("*", (c) => c.text("content"));
+    let nonce = 0;
+    // validBefore from the real clock: the adapter refuses one too far ahead.
+    const freshPayment = (realNow: number) => {
+      nonce += 1;
+      const auth = makeAuth({
+        nonce: `0x${(0xf10 + nonce).toString(16).padStart(64, "0")}`,
+        validBefore: String(realNow + 120),
+      });
+      return payment(auth, signAuth(auth));
+    };
+
+    const paidOnce = async (keyed: boolean) => {
+      const realNow = Math.floor(Date.now() / 1000);
+      const wba = keyed
+        ? await signedRequest(agent, {
+            created: realNow,
+            expires: realNow + 60,
+          })
+        : undefined;
+      const r = await app.request("http://example.com/article", {
+        headers: {
+          "user-agent": "PayingBot/2.0",
+          accept: "*/*",
+          "x-payment": freshPayment(realNow),
+          ...(wba
+            ? {
+                signature: wba.signature,
+                "signature-input": wba.signatureInput,
+                "signature-agent": wba.signatureAgent,
+              }
+            : {}),
+        },
+      });
+      expect(r.status).toBe(200);
+      await vi.waitFor(() => expect(reporter.queued).toBe(1));
+      await reporter.flush();
+      const receipt = batches.at(-1)?.[0];
+      if (!receipt) throw new Error("no receipt");
+      return { receipt, arrivedS: realNow };
+    };
+
+    for (const keyed of [true, false]) {
+      const { receipt, arrivedS } = await paidOnce(keyed);
+      expect(receipt).toMatchObject({
+        type: "PASS_PAID",
+        agent_key: null,
+        claimed_key: null,
+        ua: "",
+        count: 1,
+      });
+      expect(receipt.window_start).toBe(receipt.window_end);
+      // Built after the 1.1 s verify: never the arrival second.
+      expect(Date.parse(receipt.window_start) / 1000).toBeGreaterThan(arrivedS);
+      expect(await verifyReceipt(receipt, site.pub)).toEqual({ ok: true });
+    }
+  }, 15_000);
+
+  // H1 (Fable on #28), OPEN: Josh is deciding. This pins TODAY's behaviour,
+  // not a wanted one. recordPaid restarts the key's offer window at the paid
+  // pass, and the key's next TOLL_IGNORED publishes that second as its
+  // window_start beside its agent_key. A reader can then line it up with
+  // the PASS_PAID of the same second, and so join the key to the payment.
+  // If Josh takes the fix, this test changes with it, on purpose.
+  it("F10 H1 (open): a later keyed TOLL_IGNORED carries the paid second as window_start", async () => {
+    const { app, agent, reporter, batches, clock } = await setup();
+    const asAgent = async (extra: Record<string, string> = {}) => {
+      const wba = await signedRequest(agent, {
+        created: clock.now,
+        expires: clock.now + 60,
+      });
+      return app.request("http://example.com/article", {
+        headers: {
+          "user-agent": "PayingBot/2.0",
+          accept: "*/*",
+          signature: wba.signature,
+          "signature-input": wba.signatureInput,
+          "signature-agent": wba.signatureAgent,
+          ...extra,
+        },
+      });
+    };
+    const iso = (s: number) => new Date(s * 1000).toISOString();
+
+    clock.now = NOW + 30;
+    expect((await asAgent({ "x-payment": validPayment() })).status).toBe(200);
+    // Unpaid requests 70 s on, inside toll.window (10 m), until the grace
+    // runs out and the key's TOLL_IGNORED is emitted.
+    for (let i = 0; i < 5; i++) {
+      clock.now = NOW + 100 + 10 * i;
+      await asAgent();
+    }
+    await vi.waitFor(() => expect(reporter.queued).toBeGreaterThanOrEqual(2));
+    await reporter.flush();
+    const all = batches.flat();
+    const paid = all.find((r) => r.type === "PASS_PAID");
+    const ignored = all.find((r) => r.type === "TOLL_IGNORED");
+    if (!paid || !ignored) throw new Error("missing receipt");
+    expect(paid.agent_key).toBeNull();
+    expect(paid.window_start).toBe(iso(NOW + 30));
+    // Today: the keyed receipt names the key and starts at the paid second.
+    expect(ignored.agent_key).toBe(agent.jwk.x);
+    expect(ignored.window_start).toBe(paid.window_start);
   });
 
   // R005: a held early-payment repeat writes a ledger entry with no offer

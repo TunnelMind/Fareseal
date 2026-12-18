@@ -246,8 +246,9 @@ export function receiptFactsFor(
       // through the chain's public transfer to the site's payTo; the user
       // agent would re-draw the same link, so it goes too. ua stays a string
       // (the empty one), never null: verifyReceipt and the Commons ingest
-      // require one. The window is untouched: recordPaid resets it before
-      // this runs, so a paid pass is always count 1.
+      // require one. The caller passes the window: hono gives a paid pass
+      // count 1 over the second the receipt is built, never from the
+      // ledger (Fable M1 on #28).
       return {
         type: "PASS_PAID",
         ...base,

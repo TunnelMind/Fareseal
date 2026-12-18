@@ -321,10 +321,12 @@ stripped.
 
 A `PASS_PAID` receipt (a paid pass, x402 or voucher) is a per-site paid count
 and names no agent: `agent_key` and `claimed_key` are `null` and `ua` is `""`,
-with `count: 1` and a window at the pass. The format is the same, so older
-verifiers accept it. Why, and what a reader can still draw (including the
-signed snapshots, which still list agent keys):
-[docs/PAID-REQUESTS.md](docs/PAID-REQUESTS.md#what-a-paid-pass-publishes-conduct-receipts).
+with `count: 1` over the one second the receipt is built in. The format is
+the same, so older verifiers accept it. Other public channels can still join
+an agent key to a payment: a later keyed receipt for the same key can carry
+the paid second, and the signed snapshots list agent keys per minute. What a
+reader can still draw:
+[docs/PAID-REQUESTS.md](docs/PAID-REQUESTS.md#what-a-reader-can-still-draw).
 
 Verify one on an air-gapped machine — only the receipt and the site's public
 key are needed. The CLI is not published; run it from a checkout after

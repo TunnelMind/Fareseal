@@ -84,8 +84,18 @@ it("F10: the docs say what a paid pass publishes", () => {
     "`count: 1`",
     "x402-paid pass and a voucher pass alike",
     "Receipts signed before this release stay as signed",
-    // The residual channel: snapshots still list agent keys (Opus on #28).
-    "F10 changes only `PASS_PAID`. One other public channel still names the key",
+    // The residual channels (Opus and Fable on #28): keyed receipts that
+    // carry the paid second (H1), keyed receipts close in time (L1), and
+    // the snapshots as the Commons serves them (H2), plus path_class (L2).
+    "F10 changes only `PASS_PAID`. Other public channels still name the key",
+    "Later keyed receipts (open; Josh is deciding)",
+    "carries that same second as its `window_start`",
+    "A keyed receipt close in time",
+    "Signed traffic snapshots (open; Josh is deciding)",
+    "the per-key agent record, the\n  raw signed export",
+    "on a busy site too",
+    "for a payer\n  with a verified key and a payer without one alike",
+    "`path_class` is the first path segment",
   ])
     expect(doc).toContain(point);
 });

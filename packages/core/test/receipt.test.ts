@@ -294,7 +294,7 @@ describe("receiptFactsFor - decisions map to receipt facts", () => {
 describe("spec 187 F10 - PASS_PAID names no agent", () => {
   const agentIdentity = { kind: "agent" as const, agentKey: "k" };
   const req = { userAgent: "PayingBot/2.0", path: "/articles/42" };
-  // What hono hands over after recordPaid: one request, a one-second window.
+  // What hono hands over for a paid pass: one request, a one-second window.
   const window = { count: 1, windowStartS: NOW, windowEndS: NOW };
   const paidPasses: Array<[string, Decision]> = [
     ["x402-paid", { action: "pass", reason: "paid", identity: agentIdentity }],

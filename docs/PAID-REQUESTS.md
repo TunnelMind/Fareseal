@@ -233,31 +233,54 @@ no agent**:
 - `ua: ""`, the empty string (never null: the receipt format requires a
   string, and the unchanged `fareseal verify` and the Conduct Log Commons
   ingest accept it). A bot's user agent would name the agent just as well.
-- `site`, `path_class`, `count` and the window stay. A paid pass resets the
-  agent's offer window first, so each `PASS_PAID` is `count: 1`, never
-  counted with the offers before it. The window runs from the second the pass
-  was decided to the second its receipt is built. With settle-after-serve (an
-  arbiter, GET) both ends are the second the settle answered. With
-  settle-then-serve the window opens when the paid request arrives and closes
-  after the settle, so it spans the settle call, usually a second or a few. A
-  voucher pass has no settle and its window is the pass itself.
+- `site`, `path_class`, `count` and the window stay. Each `PASS_PAID` is
+  `count: 1` over one second: the second its receipt is built, for a payer
+  with a verified key and a payer without one alike. With settle-after-serve
+  (an arbiter, GET) that is the second the settle answered; with
+  settle-then-serve it is the second after the payment was verified (and
+  settled, where the verifier settles); for a voucher pass it is the pass
+  itself. The window never comes from the agent's offer history, so its
+  shape does not say whether the payer signed with a key.
 
-What a reader can still draw: the window lines up with the on-chain transfer
-to your `pay_to`, so the chain still shows which wallet paid your site, as it
-does with no Fareseal at all. The `PASS_PAID` receipt no longer joins the agent
-key to that. Receipts signed before this release stay as signed and still name
-the key. The other types (`TOLL_IGNORED`, `SPOOF`, `VOUCHER_MISMATCH`) are
-unchanged.
+Receipts signed before this release stay as signed and still name the key.
+The other types (`TOLL_IGNORED`, `SPOOF`, `VOUCHER_MISMATCH`) are unchanged.
 
-F10 changes only `PASS_PAID`. One other public channel still names the key:
-with the Cloudflare middleware's `snapshots` option on, each signed traffic
-snapshot (every 60 s by default) lists each agent it saw, by verified key
-(or by user agent for an unsigned one), with its running request count and
-sample paths per isolate. Paid requests are counted like any other (not
-marked as paid), and the Conduct Log Commons builds a per-key agent record
-from the snapshots. On a quiet site, a key's new request in the same minute
-as a transfer to your `pay_to` can still join the key to the wallet. With
-`snapshots` off, this channel is closed.
+### What a reader can still draw
+
+The window lines up with the on-chain transfer to your `pay_to`, so the chain
+still shows which wallet paid your site, as it does with no Fareseal at all.
+F10 changes only `PASS_PAID`. Other public channels still name the key, and
+each can still join it to that payment:
+
+- **Later keyed receipts (open; Josh is deciding).** A paid pass restarts the
+  key's offer window at the paid second. If the same key then lets the toll
+  lapse, its next `TOLL_IGNORED` or `VOUCHER_MISMATCH` names the key and
+  carries that same second as its `window_start`. A reader who lines it up
+  with the `PASS_PAID` of that second joins the key to the payment, and the
+  chain gives the wallet. So the `PASS_PAID` receipt itself no longer names
+  the key, but this release does not yet stop the conduct log as a whole from
+  joining them.
+- **A keyed receipt close in time.** A key that is mazed and then pays to get
+  out leaves a `TOLL_IGNORED` naming it a few seconds before the
+  `PASS_PAID`. On a site with few payers that is a strong hint. It follows
+  from publishing per-key unpaid conduct at all, and nothing here ends it.
+- **Signed traffic snapshots (open; Josh is deciding).** With the Cloudflare
+  middleware's `snapshots` option on, each signed snapshot (every 60 s by
+  default) lists each agent it saw, by verified key (or by user agent for an
+  unsigned one), with its running request count and up to 20 sample paths
+  per isolate (whole paths, not only the first segment). Paid requests are counted like any other. The Conduct
+  Log Commons serves the snapshots three ways: the per-key agent record, the
+  raw signed export (every `seq`, with key, user agent, count and paths) and
+  per-user-agent stats. Consecutive snapshots give each key's request count
+  per minute, so this join is not only a quiet-site risk: a wallet that pays
+  more than once gives one minute per payment, and the keys active in every
+  one of those minutes narrow to one quickly, on a busy site too. With
+  `snapshots` off, this channel is closed.
+
+One more operator note: `path_class` is the first path segment, chosen by
+the requester, up to 256 characters. After F10 it is the one free-text field
+left on a paid pass. On a site whose first segment is a tenant, user or token
+(`/alice/feed`), it can name the payer.
 
 ## Paid receipts (optional, off by default)
 

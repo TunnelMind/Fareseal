@@ -1614,10 +1614,18 @@ export function fareseal(options: FaresealOptions): MiddlewareHandler {
           decision.identity?.kind === "agent"
             ? decision.identity.agentKey
             : null;
+        // Spec 187 F10 (Fable M1 on #28): a paid or voucher pass never reads
+        // the ledger. Its window is one second, when the receipt is built,
+        // for a keyed and an unkeyed payer alike, so the window's shape
+        // cannot say whether the payer signed with a key, and a concurrent
+        // offer for the same key cannot lift count above 1.
+        const paidPass = decision.action === "pass";
         // usableState, not get: an entry only held repeats have written has
         // no offer window, and must not date the receipt (R005).
         const state =
-          agentKey === null ? undefined : ledger.usableState(agentKey);
+          agentKey === null || paidPass
+            ? undefined
+            : ledger.usableState(agentKey);
         const window = state
           ? {
               count: Math.max(state.offersInWindow, 1),
