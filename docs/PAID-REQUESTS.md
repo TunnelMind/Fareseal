@@ -249,33 +249,43 @@ The other types (`TOLL_IGNORED`, `SPOOF`, `VOUCHER_MISMATCH`) are unchanged.
 
 The window lines up with the on-chain transfer to your `pay_to`, so the chain
 still shows which wallet paid your site, as it does with no Fareseal at all.
-F10 changes only `PASS_PAID`. Other public channels still name the key, and
-each can still join it to that payment:
+Two channels that used to join an agent key to that payment are closed in
+this release (Josh, 2026-12-18):
 
-- **Later keyed receipts (open; Josh is deciding).** A paid pass restarts the
-  key's offer window at the paid second. If the same key then lets the toll
-  lapse, its next `TOLL_IGNORED` or `VOUCHER_MISMATCH` names the key and
-  carries that same second as its `window_start`. A reader who lines it up
-  with the `PASS_PAID` of that second joins the key to the payment, and the
-  chain gives the wallet. So the `PASS_PAID` receipt itself no longer names
-  the key, but this release does not yet stop the conduct log as a whole from
-  joining them.
+- **Later keyed receipts (fixed).** A key's next `TOLL_IGNORED` or
+  `VOUCHER_MISMATCH` after a paid or voucher pass opens its window at the
+  key's first unpaid request after the payment, never at the paid second. A
+  `VOUCHER_MISMATCH` with no unpaid request since the payment is dated from
+  its own request. The toll window, the grace and the maze are unchanged;
+  only the published `window_start` moved. Windows for keys that never paid
+  are unchanged.
+- **Signed traffic snapshots (fixed).** With the Cloudflare middleware's
+  `snapshots` option on, each signed snapshot (every 60 s by default) lists
+  each agent it saw, by verified key (or by user agent for an unsigned one),
+  with its running request count and up to 20 sample paths per isolate. A
+  paid or voucher pass is no longer counted there: it adds no request and no
+  path, and a key whose only requests were paid has no entry at all. The
+  Conduct Log Commons serves the snapshots three ways (the per-key agent
+  record, the raw signed export and per-user-agent stats), and all three read
+  the same `agents`, so none of them counts a paid pass. The report's
+  `would_have_paid_usd` estimate now counts unpaid requests only. With
+  `snapshots` off, this channel is closed anyway.
+
+What remains, stated plainly:
+
 - **A keyed receipt close in time.** A key that is mazed and then pays to get
   out leaves a `TOLL_IGNORED` naming it a few seconds before the
-  `PASS_PAID`. On a site with few payers that is a strong hint. It follows
-  from publishing per-key unpaid conduct at all, and nothing here ends it.
-- **Signed traffic snapshots (open; Josh is deciding).** With the Cloudflare
-  middleware's `snapshots` option on, each signed snapshot (every 60 s by
-  default) lists each agent it saw, by verified key (or by user agent for an
-  unsigned one), with its running request count and up to 20 sample paths
-  per isolate (whole paths, not only the first segment). Paid requests are counted like any other. The Conduct
-  Log Commons serves the snapshots three ways: the per-key agent record, the
-  raw signed export (every `seq`, with key, user agent, count and paths) and
-  per-user-agent stats. Consecutive snapshots give each key's request count
-  per minute, so this join is not only a quiet-site risk: a wallet that pays
-  more than once gives one minute per payment, and the keys active in every
-  one of those minutes narrow to one quickly, on a busy site too. With
-  `snapshots` off, this channel is closed.
+  `PASS_PAID`; a key that pays and then lets the toll lapse at once leaves
+  one a few seconds after. On a site with few payers that is a strong hint.
+  It follows from publishing per-key unpaid conduct at all, and nothing here
+  ends it.
+- **The unpaid request just before a payment.** The usual x402 exchange is an
+  unpaid request (the 402 offer), then the paid one. The unpaid request is
+  still counted under the key, with its path, in that minute's snapshot. So
+  for an agent that asks before it pays, the snapshot still shows the key
+  active in the minute of the payment; a wallet that pays more than once
+  gives one such minute per payment. Only a coarser per-key snapshot would
+  end this, and that was not picked.
 
 One more operator note: `path_class` is the first path segment, chosen by
 the requester, up to 256 characters. After F10 it is the one free-text field

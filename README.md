@@ -105,6 +105,11 @@ curl -H "Authorization: Bearer choose-a-secret" http://localhost:8787/_fareseal/
 The endpoint returns 404 until `report_token` is set, and 401 on a wrong
 bearer.
 
+Paid and voucher passes are not counted in `agents` (spec 187 F10), so
+`requests` and `would_have_paid_usd` cover unpaid requests only, and the
+signed snapshots built from this report carry no paid traffic. Each paid
+pass still emits its `PASS_PAID` receipt when `report = true`.
+
 ## Turning on the toll
 
 Config is TOML, validated hard at startup — an invalid value names the
@@ -322,10 +327,10 @@ stripped.
 A `PASS_PAID` receipt (a paid pass, x402 or voucher) is a per-site paid count
 and names no agent: `agent_key` and `claimed_key` are `null` and `ua` is `""`,
 with `count: 1` over the one second the receipt is built in. The format is
-the same, so older verifiers accept it. Other public channels can still join
-an agent key to a payment: a later keyed receipt for the same key can carry
-the paid second, and the signed snapshots list agent keys per minute. What a
-reader can still draw:
+the same, so older verifiers accept it. A key's later keyed receipts never
+carry the paid second, and the signed snapshots do not count paid passes. A
+keyed receipt close in time and the unpaid request just before a payment can
+still hint at the payer:
 [docs/PAID-REQUESTS.md](docs/PAID-REQUESTS.md#what-a-reader-can-still-draw).
 
 Verify one on an air-gapped machine — only the receipt and the site's public
