@@ -20,7 +20,7 @@
     "@tunnelmindai/fareseal-core": "workspace:*",
     "@tunnelmindai/fareseal-hono": "workspace:*",
     "@tunnelmindai/fareseal-maze": "workspace:*",
-    "hono": "^4.13.16"
+    "hono": "^4.13.26"
   },
   "repository": {
     "type": "git",

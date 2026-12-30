@@ -68,6 +68,12 @@ Tollbooth was renamed Fareseal on 2026-11-10.
   terminator (`%0A`, `%0D`, `%E2%80%A8`, `%E2%80%A9`) now passes through the
   fareseal middleware and reaches the origin; on 4.13.13 it returned a 404
   that skipped both.
+- The hono floor is raised again, from `^4.13.16` to `^4.13.26`, for the same
+  two packages. It fixes GHSA-fchq-xxfc-3c5m (the AWS Lambda adapters, which
+  Fareseal does not use).
+- The zod floor of `@tunnelmindai/fareseal-core` is raised from `^4.4.3` to
+  `^4.6.6`. It fixes GHSA-mrhx-c7xc-m3w5. Core uses zod only to check the
+  operator's own config file.
 
 ## 2.2.0
 
