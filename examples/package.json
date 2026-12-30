@@ -3,12 +3,12 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@hono/node-server": "^2.1.1",
+    "@hono/node-server": "^2.1.6",
     "@noble/curves": "^2.3.0",
     "@noble/hashes": "^2.3.0",
     "@tunnelmindai/fareseal-adapter-x402": "workspace:*",
     "@tunnelmindai/fareseal-core": "workspace:*",
     "@tunnelmindai/fareseal-hono": "workspace:*",
-    "hono": "^4.13.16"
+    "hono": "^4.13.26"
   }
 }

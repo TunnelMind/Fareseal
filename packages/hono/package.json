@@ -22,10 +22,10 @@
     "@tunnelmindai/fareseal-adapter-stripe": "workspace:*",
     "@tunnelmindai/fareseal-adapter-x402": "workspace:*",
     "@tunnelmindai/fareseal-maze": "workspace:*",
-    "hono": "^4.13.16"
+    "hono": "^4.13.26"
   },
   "peerDependencies": {
-    "hono": "^4.13.16"
+    "hono": "^4.13.26"
   },
   "repository": {
     "type": "git",
