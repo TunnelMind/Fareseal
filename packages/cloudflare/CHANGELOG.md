@@ -70,10 +70,13 @@ Tollbooth was renamed Fareseal on 2026-11-10.
   that skipped both.
 - The hono floor is raised again, from `^4.13.16` to `^4.13.26`, for the same
   two packages. It fixes GHSA-fchq-xxfc-3c5m (the AWS Lambda adapters, which
-  Fareseal does not use).
+  Fareseal does not use). An app that pins an older hono 4.13 exactly gets a
+  peer warning from pnpm and an install error (`ERESOLVE`) from npm.
 - The zod floor of `@tunnelmindai/fareseal-core` is raised from `^4.4.3` to
-  `^4.6.6`. It fixes GHSA-mrhx-c7xc-m3w5. Core uses zod only to check the
-  operator's own config file.
+  `^4.6.6`, the version that fixes GHSA-mrhx-c7xc-m3w5. Core uses zod only to
+  check the operator's own config file, and none of its fields use what the
+  fix changes. Behaviour change: a top-level `__proto__` key in that file was
+  ignored and is now a ConfigError, like any other unknown key.
 
 ## 2.2.0
 
